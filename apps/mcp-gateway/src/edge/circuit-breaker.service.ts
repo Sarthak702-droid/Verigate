@@ -7,6 +7,7 @@ export interface BreakerRecord {
   failureCount: number;
   successCount: number;
   openedAt: number;
+  halfOpenProbeInFlight: boolean;
 }
 
 @Injectable()
@@ -23,33 +24,51 @@ export class CircuitBreakerService {
     const key = this.getKey(tenantId, systemName);
     let rec = this.breakers.get(key);
     if (!rec) {
-      rec = { state: "CLOSED", failureCount: 0, successCount: 0, openedAt: 0 };
+      rec = {
+        state: "CLOSED",
+        failureCount: 0,
+        successCount: 0,
+        openedAt: 0,
+        halfOpenProbeInFlight: false,
+      };
       this.breakers.set(key, rec);
     }
     if (rec.state === "OPEN" && Date.now() - rec.openedAt >= this.cooldownMs) {
       rec.state = "HALF_OPEN";
       rec.successCount = 0;
+      rec.halfOpenProbeInFlight = false;
     }
     return rec;
   }
 
+  /**
+   * Atomic single-probe admission for HALF_OPEN recovery (prevents thundering herd on recovering ERP).
+   */
   canExecute(tenantId: string, systemName: string): boolean {
-    return this.getRecord(tenantId, systemName).state !== "OPEN";
+    const rec = this.getRecord(tenantId, systemName);
+    if (rec.state === "CLOSED") return true;
+    if (rec.state === "OPEN") return false;
+    // HALF_OPEN: allow exactly ONE concurrent probe request
+    if (rec.halfOpenProbeInFlight) return false;
+    rec.halfOpenProbeInFlight = true;
+    return true;
   }
 
   recordSuccess(tenantId: string, systemName: string): void {
     const rec = this.getRecord(tenantId, systemName);
     rec.failureCount = 0;
     rec.successCount += 1;
+    rec.halfOpenProbeInFlight = false;
     if (rec.state === "HALF_OPEN") rec.state = "CLOSED";
   }
 
   recordFailure(tenantId: string, systemName: string): void {
     const rec = this.getRecord(tenantId, systemName);
     rec.failureCount += 1;
-    if (rec.failureCount >= this.failureThreshold) {
+    if (rec.state === "HALF_OPEN" || rec.failureCount >= this.failureThreshold) {
       rec.state = "OPEN";
       rec.openedAt = Date.now();
+      rec.halfOpenProbeInFlight = false;
     }
   }
 

@@ -110,6 +110,20 @@ export class JwksVerifierService {
     this.logger.log(`Initialized OAuth 2.1 RS256 signing keypair (kid=${this.kid}).`);
   }
 
+  getJwksStatus(): { cached: boolean; external_configured: boolean; external_stale: boolean } {
+    const externalConfigured = Boolean(this.cfg.config.idpJwksUri);
+    const hasLocalOrExternal = true; // RS256 local public key is always initialized on boot
+    const ttlMs = 3600 * 1000;
+    const externalStale =
+      externalConfigured &&
+      (!this.externalJwksCache || Date.now() - this.externalJwksCache.fetchedAt > ttlMs);
+    return {
+      cached: hasLocalOrExternal,
+      external_configured: externalConfigured,
+      external_stale: externalStale,
+    };
+  }
+
   getJwksDocument(): { keys: Array<Record<string, unknown>> } {
     return { keys: [this.publicJwk] };
   }

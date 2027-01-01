@@ -15,6 +15,8 @@ import { PiiRedactorService } from "../src/scrubber/regex-redactor.service";
 import { PromptInjectionWrapperService } from "../src/scrubber/prompt-injection-wrapper";
 import { PaginationClamperService } from "../src/policy/pagination-clamper.service";
 import { escapeCsvCell } from "../src/audit/siem-exporter.service";
+import { RbacPolicyService } from "../src/auth/rbac-policy.service";
+import { ToolPinVerifierService } from "../src/policy/tool-pin-verifier.service";
 
 let app: INestApplication;
 let baseUrl: string;
@@ -583,6 +585,52 @@ describe("Verigate 6-Layer Zero-Trust MCP Gateway Full Production E2E", () => {
       assert.equal(tamperRes.status, 403);
     } finally {
       process.env.NODE_ENV = prevEnv;
+    }
+  });
+
+  it("enforces HALF_OPEN single-probe CB, 503 /health/ready on tamper, tools/list pin check & RBAC amount guard", async () => {
+    // 1. HALF_OPEN single-probe admission
+    const cb = app.get(CircuitBreakerService);
+    const tenant = "tenant-cb-probe-test";
+    cb.recordFailure(tenant, "erp");
+    cb.recordFailure(tenant, "erp");
+    cb.recordFailure(tenant, "erp");
+    assert.equal(cb.getState(tenant, "erp").state, "OPEN");
+    assert.equal(cb.canExecute(tenant, "erp"), false);
+    // Simulate cooldown expiry by mutating openedAt via internal map
+    const rec = (cb as any).breakers.get(`cb:downstream:${tenant}:erp`);
+    rec.openedAt = Date.now() - 31_000;
+    assert.equal(cb.canExecute(tenant, "erp"), true);  // Single probe allowed
+    assert.equal(cb.canExecute(tenant, "erp"), false); // Concurrent 2nd request blocked
+    cb.recordFailure(tenant, "erp");
+    assert.equal(cb.getState(tenant, "erp").state, "OPEN"); // Re-opens immediately on probe failure
+
+    // 2. RBAC rejects negative, zero, NaN, Infinity amounts
+    const rbac = app.get(RbacPolicyService);
+    assert.equal(rbac.evaluate(["sales-ops"], "erp.issue_credit_memo", -500).allowed, false);
+    assert.equal(rbac.evaluate(["sales-ops"], "erp.issue_credit_memo", 0).allowed, false);
+    assert.equal(rbac.evaluate(["sales-ops"], "erp.issue_credit_memo", Number.NaN).allowed, false);
+    assert.equal(rbac.evaluate(["sales-ops"], "erp.issue_credit_memo", Number.POSITIVE_INFINITY).allowed, false);
+
+    // 3. /health/ready tolerant normally (200) & returns 503 + hides tool in tools/list when tampered
+    const healthyRes = await fetch(`${baseUrl}/health/ready`);
+    assert.equal(healthyRes.status, 200);
+    const healthyBody = (await healthyRes.json()) as any;
+    assert.equal(healthyBody.jwks_cached, true);
+
+    const pins = app.get(ToolPinVerifierService);
+    const salesToken = await getPkceToken("sales-ops");
+    pins.setSimulatedTamper("crm.get_overdue_accounts", true);
+    try {
+      const degradedRes = await fetch(`${baseUrl}/health/ready`);
+      assert.equal(degradedRes.status, 503);
+      const listRes = await postMcp({ jsonrpc: "2.0", id: "list-pin-1", method: "tools/list" }, salesToken);
+      assert.equal(listRes.status, 200);
+      const names = (listRes.json.result.tools as Array<{ name: string }>).map((t) => t.name);
+      assert.ok(!names.includes("crm.get_overdue_accounts"));
+      assert.ok(listRes.json.result._meta.blocked_unverified_tools >= 1);
+    } finally {
+      pins.setSimulatedTamper("crm.get_overdue_accounts", false);
     }
   });
 });
