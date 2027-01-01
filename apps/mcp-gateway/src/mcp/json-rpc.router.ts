@@ -136,9 +136,20 @@ export class JsonRpcRouterService {
     }
 
     if (method === "tools/list") {
+      let blockedUnverifiedTools = 0;
       const entitledTools = this.toolPins
         .listTools()
-        .filter((t) => t.is_active && this.rbac.evaluate(principal.groups, t.tool_name).allowed)
+        .filter((t) => {
+          if (!t.is_active || !this.rbac.evaluate(principal.groups, t.tool_name).allowed) {
+            return false;
+          }
+          const pin = this.toolPins.verifyToolPin(t.tool_name);
+          if (!pin.valid) {
+            blockedUnverifiedTools += 1;
+            return false;
+          }
+          return true;
+        })
         .map((t) => ({
           name: t.tool_name,
           description: t.description,
@@ -164,6 +175,7 @@ export class JsonRpcRouterService {
               filtered_for_principal: principal.email,
               idp_groups: principal.groups,
               dynamic_tool_registration: "BLOCKED",
+              blocked_unverified_tools: blockedUnverifiedTools,
             },
           },
         },

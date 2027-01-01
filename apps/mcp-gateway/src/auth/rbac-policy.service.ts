@@ -63,6 +63,21 @@ export class RbacPolicyService implements OnModuleInit {
   }
 
   evaluate(idpGroups: string[], toolName: string, amountUsd?: number): RbacDecision {
+    // Reject non-positive, NaN, or Infinity financial amounts (credit-memo reversal exploit)
+    if (amountUsd !== undefined) {
+      if (typeof amountUsd !== "number" || !Number.isFinite(amountUsd) || amountUsd <= 0) {
+        return {
+          allowed: false,
+          policyVersion: this.version,
+          matchedGroup: null,
+          piiRedactionRules: [],
+          hitlApproverGroup: null,
+          maxAmountThreshold: null,
+          reason: `Invalid financial amount '${amountUsd}': must be a finite positive number.`,
+        };
+      }
+    }
+
     // Explicit DENY always wins
     for (const group of idpGroups) {
       const rule = this.ruleMap.get(`${group}::${toolName}`);
