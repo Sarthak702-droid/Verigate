@@ -1,32 +1,48 @@
 import { Injectable } from "@nestjs/common";
+import { randomBytes } from "node:crypto";
+import { normalizeAndStripInvisible } from "./regex-redactor.service";
 
 const INJECTION_SIGNALS = [
   /ignore\s+(all\s+)?previous\s+instructions/i,
   /system\s+prompt/i,
-  /call\s+[a-z]+\.[a-z_]+/i,
+  /call\s+[a-z]+[._][a-z_]+/i,
   /export\s+all\s+accounts/i,
   /bypass\s+(policy|rbac|approval)/i,
-  /<\/data>/i,
+  /<\/?data(?:-[0-9a-f]+)?\s*>/i,
+  /!\[[^\]]*\]\(\s*https?:\/\/[^)]+\)/i,
 ];
+
+const MARKDOWN_IMAGE_REGEX = /!\[([^\]]*)\]\(\s*(?:https?:)?\/\/[^)\s]+(?:\s+"[^"]*")?\s*\)/gi;
 
 /**
  * Indirect Prompt Injection Containment.
- * Wraps untrusted external text inside escaped <data>...</data> boundaries
- * so LLM interpreters treat content strictly as inert data.
+ * 1. Unicode NFKC normalizes and strips zero-width / BiDi / Tag characters before scanning.
+ * 2. Neutralizes markdown image exfiltration URLs (`![alt](https://attacker/?d=...)`).
+ * 3. Wraps untrusted external text inside per-call nonce-tagged `<data-XXXXXXXXXXXX>` boundaries
+ *    while escaping any embedded `<data>` / `</data>` tags.
  */
 @Injectable()
 export class PromptInjectionWrapperService {
   detectInjectionSignals(text: string): boolean {
-    return INJECTION_SIGNALS.some((re) => re.test(text));
+    const clean = normalizeAndStripInvisible(text);
+    return INJECTION_SIGNALS.some((re) => re.test(clean));
   }
 
   wrapUntrustedText(raw: string): { wrapped: string; injectionDetected: boolean } {
-    const injectionDetected = this.detectInjectionSignals(raw);
-    const escaped = raw
-      .replace(/<\/data>/gi, "&lt;/data&gt;")
-      .replace(/<data>/gi, "&lt;data&gt;");
+    const clean = normalizeAndStripInvisible(raw);
+    const injectionDetected = INJECTION_SIGNALS.some((re) => re.test(clean));
+    const nonce = randomBytes(6).toString("hex");
+
+    const neutralized = clean
+      .replace(MARKDOWN_IMAGE_REGEX, (_match, alt: string) => {
+        const safeAlt = String(alt || "external-image").replace(/[\[\]]/g, "");
+        return `[IMAGE_EXFIL_BLOCKED: ${safeAlt}]`;
+      })
+      .replace(/<\/data(?:-[0-9a-f]+)?>/gi, "&lt;/data&gt;")
+      .replace(/<data(?:-[0-9a-f]+)?>/gi, "&lt;data&gt;");
+
     return {
-      wrapped: `<data>${escaped}</data>`,
+      wrapped: `<data-${nonce}>${neutralized}</data-${nonce}>`,
       injectionDetected,
     };
   }
