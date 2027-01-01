@@ -7,10 +7,53 @@
 # PRODUCTION ISOLATION NOTE (Issue #10):
 #   - Gateway Valkey MUST run with `--maxmemory-policy noeviction`, TLS, and ACLs so
 #     HITL locks (`hitl:lock:*`), OAuth PKCE codes, and circuit breakers are NEVER evicted.
-#   - If running n8n in Queue Mode (BullMQ), deploy a SEPARATE dedicated Valkey/Redis instance
-#     for n8n queues so queue spikes never share blast radius with gateway security state.
+#   - n8n Queue Mode (BullMQ) runs against its own dedicated `valkey-n8n` and `postgres-n8n`
+#     (PG 17) instances so workflow/queue spikes never share blast radius with gateway security
+#     state or Verigate's RLS-enforced tables.
+#   - Gateway `postgres` is currently PG 16 (n8n compatibility ends when PG 19.1 ships,
+#     expected Feb 2027); keep n8n isolated on `postgres-n8n` (PG 17) and plan PG 17/18
+#     dump-and-restore upgrade for `postgres`.
 #   - Caddy binds host 80/443 inside the container; for unprivileged non-root Kubernetes pods,
 #     terminate on port 8443 behind the ingress LB or grant only CAP_NET_BIND_SERVICE.
+#
+# N8N ENV ACCESS HARDENING:
+#   - All workflows in workflows/n8n/*.json use n8n Credentials (`httpBearerAuth`,
+#     `httpHeaderAuth`, `crypto`) and internal Docker DNS, so `N8N_BLOCK_ENV_ACCESS_IN_NODE`
+#     is enforced (`true`) and raw gateway/HMAC secrets are NOT passed into n8n container env.
+
+x-n8n-env: &n8n-env
+  DB_TYPE: postgresdb
+  DB_POSTGRESDB_HOST: postgres-n8n
+  DB_POSTGRESDB_PORT: 5432
+  DB_POSTGRESDB_DATABASE: n8n
+  DB_POSTGRESDB_USER: ${N8N_DB_USER:-n8n}
+  DB_POSTGRESDB_PASSWORD: ${N8N_DB_PASSWORD:?Set N8N_DB_PASSWORD in .env or Vault}
+  EXECUTIONS_MODE: queue
+  QUEUE_BULL_REDIS_HOST: valkey-n8n
+  QUEUE_BULL_REDIS_PORT: 6379
+  QUEUE_BULL_REDIS_PASSWORD: ${N8N_VALKEY_PASSWORD:?Set N8N_VALKEY_PASSWORD in .env or Vault}
+  QUEUE_HEALTH_CHECK_ACTIVE: "true"
+  # In n8n 2.x queue mode, route manual editor runs to workers (matches 3.x default)
+  OFFLOAD_MANUAL_EXECUTIONS_TO_WORKERS: "true"
+  # Generate once via `openssl rand -base64 32` and back up off-host in Vault; identical across main & workers
+  N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:?Set N8N_ENCRYPTION_KEY in Vault}
+  # n8n >= 2.30 / 3.x uses N8N_WEBHOOK_URL (WEBHOOK_URL deprecated in 2.35)
+  N8N_WEBHOOK_URL: ${N8N_WEBHOOK_URL:-http://n8n-main:5678/}
+  N8N_DEFAULT_BINARY_DATA_MODE: database
+  EXECUTIONS_DATA_PRUNE: "true"
+  EXECUTIONS_DATA_MAX_AGE: 168
+  EXECUTIONS_DATA_PRUNE_MAX_COUNT: 10000
+  # Zero PII retention in n8n execution history on success
+  EXECUTIONS_DATA_SAVE_ON_SUCCESS: none
+  N8N_DIAGNOSTICS_ENABLED: "false"
+  N8N_PERSONALIZATION_ENABLED: "false"
+  N8N_RUNNERS_MODE: external
+  N8N_RUNNERS_AUTH_TOKEN: ${N8N_RUNNERS_AUTH_TOKEN:?Set N8N_RUNNERS_AUTH_TOKEN in .env or Vault}
+  N8N_RUNNERS_BROKER_PORT: 5679
+  # Keep 300s explicitly for seamless future n8n 3.x upgrade (3.0 drops default to 60s)
+  N8N_RUNNERS_TASK_TIMEOUT: 300
+  # All workflows use encrypted n8n Credentials; block $env/process.env access in nodes
+  N8N_BLOCK_ENV_ACCESS_IN_NODE: "true"
 
 services:
   caddy:
@@ -61,10 +104,19 @@ services:
       HITL_HMAC_SECRET: ${HITL_HMAC_SECRET:?Set HITL_HMAC_SECRET in .env or Vault}
       HITL_PAYLOAD_ENC_KEY: ${HITL_PAYLOAD_ENC_KEY:?Set HITL_PAYLOAD_ENC_KEY in .env or Vault}
       INTERNAL_BRIDGE_SECRET: ${INTERNAL_BRIDGE_SECRET:?Set INTERNAL_BRIDGE_SECRET in .env or Vault}
+      OAUTH_JWT_KEY_ID: ${OAUTH_JWT_KEY_ID:-verigate-rs256-key-2026-12}
+      OAUTH_JWT_PRIVATE_KEY_PEM: ${OAUTH_JWT_PRIVATE_KEY_PEM:?Set OAUTH_JWT_PRIVATE_KEY_PEM in .env or Vault}
+      OAUTH_M2M_JWT_TTL_SECONDS: ${OAUTH_M2M_JWT_TTL_SECONDS:-900}
+      OAUTH_M2M_SECRET_N8N_HYGIENE_WORKER: ${OAUTH_M2M_SECRET_N8N_HYGIENE_WORKER:-}
+      OAUTH_M2M_SECRET_N8N_RECON_WORKER: ${OAUTH_M2M_SECRET_N8N_RECON_WORKER:-}
+      OAUTH_M2M_SECRET_N8N_INBOX_ORDERS: ${OAUTH_M2M_SECRET_N8N_INBOX_ORDERS:-}
+      OAUTH_M2M_CLIENTS_JSON: ${OAUTH_M2M_CLIENTS_JSON:-}
       SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
       SLACK_SIGNING_SECRET: ${SLACK_SIGNING_SECRET:?Set SLACK_SIGNING_SECRET in .env or Vault}
       TEAMS_WEBHOOK_URL: ${TEAMS_WEBHOOK_URL:-}
       SIEM_WEBHOOK_URL: ${SIEM_WEBHOOK_URL:-}
+      N8N_HITL_EXECUTE_WEBHOOK_URL: http://n8n-main:5678/webhook/verigate-hitl-execute
+      HITL_EXECUTION_MODE: ${HITL_EXECUTION_MODE:-n8n}
     depends_on:
       postgres:
         condition: service_healthy
@@ -157,21 +209,132 @@ services:
       retries: 10
     networks: [verigate_net]
 
-  n8n:
-    image: n8nio/n8n:latest
+  # Dedicated PostgreSQL 17 instance for n8n (isolated from Verigate RLS tables; avoids PG 16 EOL)
+  postgres-n8n:
+    image: postgres:17-alpine
     restart: unless-stopped
-    ports:
-      - "5678:5678"
     environment:
-      N8N_HOST: localhost
+      POSTGRES_DB: n8n
+      POSTGRES_USER: ${N8N_DB_USER:-n8n}
+      POSTGRES_PASSWORD: ${N8N_DB_PASSWORD:?Set N8N_DB_PASSWORD in .env or Vault}
+    volumes:
+      - pg_n8n_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER:-n8n}\" -d n8n"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [verigate_net]
+
+  # Dedicated BullMQ queue Valkey for n8n — NEVER share with gateway security `valkey`
+  valkey-n8n:
+    image: valkey/valkey:8-alpine
+    restart: unless-stopped
+    command:
+      [
+        "valkey-server",
+        "--requirepass",
+        "${N8N_VALKEY_PASSWORD:?Set N8N_VALKEY_PASSWORD in .env or Vault}",
+        "--appendonly",
+        "yes",
+        "--save",
+        "60",
+        "1",
+        "--maxmemory-policy",
+        "noeviction",
+        "--loglevel",
+        "warning",
+      ]
+    environment:
+      VALKEY_N8N_PASSWORD: ${N8N_VALKEY_PASSWORD:?Set N8N_VALKEY_PASSWORD in .env or Vault}
+    volumes:
+      - valkey_n8n_data:/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "REDISCLI_AUTH=\"$$VALKEY_N8N_PASSWORD\" valkey-cli --no-auth-warning ping | grep -q PONG",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [verigate_net]
+
+  # n8n 2.x LTS (maintenance security fixes through Dec 2027) — pinned, UI + webhook ingress
+  n8n-main:
+    image: n8nio/n8n:2.50.23
+    restart: unless-stopped
+    # Bind strictly to loopback; expose externally only via VPN/Zero-Trust tunnel or SSO/BasicAuth proxy
+    # Task broker port 5679 is NEVER published to host
+    ports:
+      - "127.0.0.1:5678:5678"
+    environment:
+      <<: *n8n-env
+      N8N_HOST: ${N8N_HOST:-localhost}
       N8N_PORT: 5678
-      MCP_GATEWAY_URL: http://mcp-gateway:3100
-      MOCK_ERP_URL: http://mock-erp:4100
-      HITL_HMAC_SECRET: ${HITL_HMAC_SECRET:?Set HITL_HMAC_SECRET in .env or Vault}
-      INTERNAL_BRIDGE_SECRET: ${INTERNAL_BRIDGE_SECRET:?Set INTERNAL_BRIDGE_SECRET in .env or Vault}
+      N8N_DISABLE_UI: "false"
     volumes:
       - n8n_data:/home/node/.n8n
       - ../../workflows/n8n:/workflows:ro
+    depends_on:
+      postgres-n8n:
+        condition: service_healthy
+      valkey-n8n:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5678/healthz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks: [verigate_net]
+
+  # n8n BullMQ execution worker + internal task broker (port 5679 internal only)
+  n8n-worker:
+    image: n8nio/n8n:2.50.23
+    command: worker --concurrency=5
+    restart: unless-stopped
+    environment:
+      <<: *n8n-env
+      N8N_DISABLE_UI: "true"
+      N8N_RUNNERS_BROKER_LISTEN_ADDRESS: 0.0.0.0
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ../../workflows/n8n:/workflows:ro
+    depends_on:
+      postgres-n8n:
+        condition: service_healthy
+      valkey-n8n:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5678/healthz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks: [verigate_net]
+
+  # Isolated external task runner sidecar (JS + Python) paired with n8n-worker broker
+  n8n-runner:
+    image: n8nio/runners:2.50.23
+    restart: unless-stopped
+    environment:
+      N8N_RUNNERS_TASK_BROKER_URI: http://n8n-worker:5679
+      # Note: n8nio/runners does not support *_FILE secret variants
+      N8N_RUNNERS_AUTH_TOKEN: ${N8N_RUNNERS_AUTH_TOKEN:?Set N8N_RUNNERS_AUTH_TOKEN in .env or Vault}
+      N8N_RUNNERS_LAUNCHER_LOG_LEVEL: info
+      N8N_RUNNERS_TASK_TIMEOUT: 300
+    volumes:
+      - ./n8n-task-runners.json:/etc/n8n-task-runners.json:ro
+    depends_on:
+      n8n-worker:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5680/healthz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
     networks: [verigate_net]
 
   presidio-analyzer:
@@ -229,7 +392,9 @@ volumes:
   caddy_data:
   caddy_config:
   pg_data:
+  pg_n8n_data:
   valkey_data:
+  valkey_n8n_data:
   n8n_data:
   ch_data:
   qdrant_data:

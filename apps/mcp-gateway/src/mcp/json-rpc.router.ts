@@ -51,6 +51,15 @@ export class JsonRpcRouterService {
     private readonly specAdapter: SpecVersionAdapter,
   ) {}
 
+  private requiredScopeForMode(accessMode: string): string {
+    return accessMode === "HITL_WRITE" ? "mcp:write:hitl" : "mcp:read";
+  }
+
+  private hasScope(principal: AuthenticatedPrincipal, requiredScope: string): boolean {
+    const scopes = (principal.scope || "").split(/\s+/).filter(Boolean);
+    return scopes.includes(requiredScope);
+  }
+
   private rpcError(
     id: string | number | null | undefined,
     errKey: keyof typeof MCP_ERROR_CODES,
@@ -140,7 +149,11 @@ export class JsonRpcRouterService {
       const entitledTools = this.toolPins
         .listTools()
         .filter((t) => {
-          if (!t.is_active || !this.rbac.evaluate(principal.groups, t.tool_name).allowed) {
+          if (
+            !t.is_active ||
+            !this.hasScope(principal, this.requiredScopeForMode(t.access_mode)) ||
+            !this.rbac.evaluate(principal.groups, t.tool_name).allowed
+          ) {
             return false;
           }
           const pin = this.toolPins.verifyToolPin(t.tool_name);
@@ -250,6 +263,32 @@ export class JsonRpcRouterService {
       return this.rpcError(rpc.id, "FORBIDDEN_RBAC", rbacDecision.reason, {
         principal: principal.email,
         idp_groups: principal.groups,
+      });
+    }
+
+    // Pipeline 2b.1: OAuth Scope Enforcement (independent of IdP group membership)
+    const requiredScope = this.requiredScopeForMode(tool.access_mode);
+    if (!this.hasScope(principal, requiredScope)) {
+      const reason = `Missing required OAuth scope '${requiredScope}' for '${toolName}' (${tool.access_mode}).`;
+      await this.audit.log({
+        agent_client_id: principal.client_id,
+        human_principal: principal.email,
+        delegation_chain: delegation,
+        tool_name: toolName,
+        sanitized_param_hash: paramHash,
+        resource_id: String(rawArgs.invoice_id || rawArgs.account_id || "") || null,
+        normalized_action: "DENY",
+        policy_id_version: rbacDecision.policyVersion,
+        allow_deny: "DENY",
+        decision_reason: reason,
+        execution_outcome: "BLOCKED_RBAC",
+        latency_ms: Date.now() - startMs,
+      });
+      return this.rpcError(rpc.id, "FORBIDDEN_RBAC", reason, {
+        principal: principal.email,
+        idp_groups: principal.groups,
+        required_scope: requiredScope,
+        token_scope: principal.scope,
       });
     }
 

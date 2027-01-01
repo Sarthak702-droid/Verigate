@@ -6,6 +6,7 @@ const dataset = generateSeedDataset();
 const accounts: MockAccount[] = dataset.accounts;
 const invoices: MockInvoice[] = dataset.invoices;
 const processedIdempotencyKeys = new Map<string, unknown>();
+let creditMemoWriteHits = 0;
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, {
@@ -46,6 +47,8 @@ const server = createServer(async (req, res) => {
         service: "verigate-mock-erp",
         accounts_count: accounts.length,
         invoices_count: invoices.length,
+        credit_memo_hits: creditMemoWriteHits,
+        credit_memo_unique_keys: processedIdempotencyKeys.size,
       });
     }
 
@@ -82,6 +85,7 @@ const server = createServer(async (req, res) => {
     }
 
     if (url.pathname === "/api/credit-memo" && req.method === "POST") {
+      creditMemoWriteHits += 1;
       const idemKey = String(req.headers["x-idempotency-key"] || "");
       if (idemKey && processedIdempotencyKeys.has(idemKey)) {
         return sendJson(res, 200, processedIdempotencyKeys.get(idemKey));
@@ -163,4 +167,46 @@ server.listen(PORT, () => {
   console.log(
     `[verigate-mock-erp] Listening on http://localhost:${PORT} (${accounts.length} accounts, ${invoices.length} invoices)`,
   );
+});
+
+server.on("error", (error: NodeJS.ErrnoException) => {
+  if (error.code !== "EADDRINUSE") {
+    console.error(`[verigate-mock-erp] Failed to listen on port ${PORT}:`, error);
+    process.exitCode = 1;
+    return;
+  }
+
+  void fetch(`http://127.0.0.1:${PORT}/health`, {
+    signal: AbortSignal.timeout(1000),
+  })
+    .then(async (response) => {
+      if (!response.ok) return false;
+      const body: unknown = await response.json();
+      return (
+        typeof body === "object" &&
+        body !== null &&
+        "service" in body &&
+        body.service === "verigate-mock-erp"
+      );
+    })
+    .then((isMockErpRunning) => {
+      if (isMockErpRunning) {
+        console.log(`[verigate-mock-erp] Already running on http://localhost:${PORT}`);
+        return;
+      }
+
+      console.error(
+        `[verigate-mock-erp] Port ${PORT} is already in use by another service. ` +
+          `Stop that service or set MOCK_ERP_PORT to a free port.`,
+      );
+      process.exitCode = 1;
+    })
+    .catch((probeError: unknown) => {
+      console.error(
+        `[verigate-mock-erp] Port ${PORT} is already in use and the existing service could not be verified. ` +
+          `Stop that service or set MOCK_ERP_PORT to a free port.`,
+        probeError,
+      );
+      process.exitCode = 1;
+    });
 });

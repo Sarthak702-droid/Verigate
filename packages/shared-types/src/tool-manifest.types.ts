@@ -63,9 +63,40 @@ export const HitlStatusSchema = z.enum([
 ]);
 export type HitlStatus = z.infer<typeof HitlStatusSchema>;
 
+export const HitlOutboxStatusSchema = z.enum(["PENDING", "DISPATCHED", "DEAD_LETTER"]);
+export type HitlOutboxStatus = z.infer<typeof HitlOutboxStatusSchema>;
+
+export interface HitlOutboxPayload {
+  request_id: string;
+  tenant_id: string;
+  key_id: string;
+  tool_name: string;
+  policy_version: string;
+  requester_principal: string;
+  approver_principal: string;
+  expires_at: string;
+  args: Record<string, unknown>;
+  canonical_args_hash: string;
+  canonical_payload: string;
+  payload_hmac_sha256: string;
+  idempotency_key: string;
+}
+
+export interface HitlOutboxRow {
+  outbox_id: string;
+  tenant_id: string;
+  request_id: string;
+  payload_json: HitlOutboxPayload;
+  status: HitlOutboxStatus;
+  attempts: number;
+  next_attempt_at: string;
+  created_at: string;
+}
+
 export interface HitlApprovalRequest {
   request_id: string;
   tenant_id: string;
+  idempotency_key?: string | null;
   requester_principal: string;
   agent_client_id: string;
   tool_name: string;
@@ -83,6 +114,8 @@ export interface HitlApprovalRequest {
   channel_message_ts: string | null;
   approver_principal: string | null;
   decision_reason: string | null;
+  execution_attempts?: number;
+  last_error?: string | null;
   required_approver_group: string | null;
   created_at: string;
   expires_at: string;

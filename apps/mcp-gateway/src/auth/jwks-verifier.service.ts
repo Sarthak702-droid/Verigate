@@ -3,6 +3,7 @@ import {
   generateKeyPairSync,
   createSign,
   createVerify,
+  createPrivateKey,
   createPublicKey,
   randomUUID,
   type KeyObject,
@@ -22,6 +23,7 @@ export interface AuthenticatedPrincipal {
   idp_provider: string;
   exp: number;
   nbf: number;
+  token_mode?: "OBO_RFC8693" | "SCOPED_GROUP_SERVICE_ACCOUNT";
 }
 
 export interface DemoPersona {
@@ -90,24 +92,58 @@ export class JwksVerifierService {
   private readonly logger = new Logger(JwksVerifierService.name);
   private readonly privateKey: KeyObject;
   private readonly publicKey: KeyObject;
-  private readonly kid = "verigate-rs256-key-2026-12";
+  private readonly kid: string;
   private readonly publicJwk: Record<string, unknown>;
   private externalJwksCache: { keys: Array<Record<string, unknown>>; fetchedAt: number } | null =
     null;
 
   constructor(private readonly cfg: GatewayConfigService) {
-    const { privateKey, publicKey } = generateKeyPairSync("rsa", {
-      modulusLength: 2048,
-    });
-    this.privateKey = privateKey;
-    this.publicKey = publicKey;
+    this.kid = this.cfg.config.oauthJwtKeyId || "verigate-rs256-key-2026-12";
+    const configuredPem = this.cfg.config.oauthJwtPrivateKeyPem;
+
+    if (configuredPem) {
+      const privateKey = createPrivateKey(configuredPem);
+      if (privateKey.asymmetricKeyType !== "rsa") {
+        throw new Error(
+          `OAUTH_JWT_PRIVATE_KEY_PEM must be an RSA key for RS256 (got ${privateKey.asymmetricKeyType || "unknown"}).`,
+        );
+      }
+      const modulusLength = privateKey.asymmetricKeyDetails?.modulusLength || 0;
+      if (modulusLength < 2048) {
+        throw new Error(
+          `OAUTH_JWT_PRIVATE_KEY_PEM RSA key length must be >= 2048 bits (got ${modulusLength}).`,
+        );
+      }
+      this.privateKey = privateKey;
+      this.publicKey = createPublicKey(privateKey);
+      this.logger.log(
+        `Loaded persistent OAuth 2.1 RS256 signing key from env/Vault (kid=${this.kid}).`,
+      );
+    } else if (process.env.NODE_ENV === "production") {
+      throw new Error(
+        "Refusing to generate ephemeral RS256 signing key in NODE_ENV=production. Set OAUTH_JWT_PRIVATE_KEY_PEM and OAUTH_JWT_KEY_ID from Vault/KMS.",
+      );
+    } else {
+      const { privateKey, publicKey } = generateKeyPairSync("rsa", {
+        modulusLength: 2048,
+      });
+      this.privateKey = privateKey;
+      this.publicKey = publicKey;
+      this.logger.warn(
+        `Generated ephemeral dev/test OAuth 2.1 RS256 signing keypair (kid=${this.kid}). Set OAUTH_JWT_PRIVATE_KEY_PEM for restart persistence.`,
+      );
+    }
+
     this.publicJwk = {
-      ...(publicKey.export({ format: "jwk" }) as Record<string, unknown>),
+      ...(this.publicKey.export({ format: "jwk" }) as Record<string, unknown>),
       kid: this.kid,
       use: "sig",
       alg: "RS256",
     };
-    this.logger.log(`Initialized OAuth 2.1 RS256 signing keypair (kid=${this.kid}).`);
+  }
+
+  getKeyId(): string {
+    return this.kid;
   }
 
   getJwksStatus(): { cached: boolean; external_configured: boolean; external_stale: boolean } {
@@ -136,13 +172,14 @@ export class JwksVerifierService {
     clientId: string;
     scope?: string;
     ttlSeconds?: number;
+    tokenMode?: "OBO_RFC8693" | "SCOPED_GROUP_SERVICE_ACCOUNT";
   }): { access_token: string; expires_in: number; token_type: "Bearer"; jti: string } {
     const now = Math.floor(Date.now() / 1000);
     const ttl = params.ttlSeconds ?? this.cfg.config.oauthJwtTtlSeconds;
     const jti = randomUUID();
 
     const header = { alg: "RS256", typ: "at+jwt", kid: this.kid };
-    const payload = {
+    const payload: Record<string, unknown> = {
       iss: this.cfg.config.oauthIssuer,
       aud: this.cfg.config.oauthAudience,
       sub: params.sub,
@@ -157,6 +194,9 @@ export class JwksVerifierService {
       exp: now + ttl,
       jti,
     };
+    if (params.tokenMode) {
+      payload.token_mode = params.tokenMode;
+    }
 
     const signingInput = `${b64urlEncode(JSON.stringify(header))}.${b64urlEncode(
       JSON.stringify(payload),
@@ -237,6 +277,12 @@ export class JwksVerifierService {
       throw new Error("JWT token not yet valid (nbf)");
     }
 
+    const tokenMode =
+      payload.token_mode === "OBO_RFC8693" ||
+      payload.token_mode === "SCOPED_GROUP_SERVICE_ACCOUNT"
+        ? payload.token_mode
+        : undefined;
+
     return {
       sub: String(payload.sub || ""),
       email: String(payload.email || payload.sub || ""),
@@ -250,6 +296,7 @@ export class JwksVerifierService {
       idp_provider: String(payload.idp_provider || this.cfg.config.idpProvider),
       exp: payload.exp,
       nbf: typeof payload.nbf === "number" ? payload.nbf : now,
+      token_mode: tokenMode,
     };
   }
 }

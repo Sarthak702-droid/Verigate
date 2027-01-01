@@ -2,7 +2,7 @@
 # If no explicit ALLOW rule matches (tenant_id, idp_group, tool_name),
 # execution is unconditionally denied with HTTP 403 FORBIDDEN_RBAC.
 
-version: "2026.12.1"
+version: "2026.12.2"
 default_effect: "DENY"
 
 rules:
@@ -135,3 +135,48 @@ rules:
     tool_name: "crm.get_account_health"
     effect: "ALLOW"
     pii_redaction_rules: ["SSN", "EIN", "IBAN", "CREDIT_CARD", "SALARY_NOTES", "EMAIL", "PHONE", "TAX_ID"]
+
+  # =====================================================================
+  # n8n M2M Worker Groups — Least-Privilege Service Account RBAC Policies
+  # (No worker may self-approve; n8n-sop-ingester is Tier 3 Qdrant-only.)
+  # =====================================================================
+
+  # n8n-hygiene-worker -> n8n-crm-read (ONLY crm.get_overdue_accounts)
+  - policy_version: "m2m_crm_read_v1.0"
+    idp_group: "n8n-crm-read"
+    tool_name: "crm.get_overdue_accounts"
+    effect: "ALLOW"
+    pii_redaction_rules: ["SSN", "EIN", "IBAN", "CREDIT_CARD", "SALARY_NOTES", "EMAIL", "PHONE"]
+
+  # n8n-recon-worker -> n8n-finance-recon (scoped ERP read + HITL-only credit memo proposal)
+  - policy_version: "m2m_finance_recon_v1.0"
+    idp_group: "n8n-finance-recon"
+    tool_name: "erp.get_open_invoices"
+    effect: "ALLOW"
+    pii_redaction_rules: ["SSN", "EIN", "IBAN", "CREDIT_CARD", "TAX_ID"]
+
+  - policy_version: "m2m_finance_recon_v1.0"
+    idp_group: "n8n-finance-recon"
+    tool_name: "erp.draft_invoice_reconciliation"
+    effect: "ALLOW"
+    pii_redaction_rules: ["SSN", "EIN", "IBAN", "CREDIT_CARD", "TAX_ID"]
+
+  - policy_version: "m2m_finance_recon_v1.0"
+    idp_group: "n8n-finance-recon"
+    tool_name: "erp.issue_credit_memo"
+    effect: "ALLOW"
+    hitl_approver_group: "finance-managers"
+    max_amount_threshold: 10000
+
+  # n8n-inbox-orders -> n8n-order-intake (ONLY erp.draft_invoice_reconciliation & crm.get_account_health)
+  - policy_version: "m2m_order_intake_v1.0"
+    idp_group: "n8n-order-intake"
+    tool_name: "erp.draft_invoice_reconciliation"
+    effect: "ALLOW"
+    pii_redaction_rules: ["SSN", "EIN", "IBAN", "CREDIT_CARD", "TAX_ID"]
+
+  - policy_version: "m2m_order_intake_v1.0"
+    idp_group: "n8n-order-intake"
+    tool_name: "crm.get_account_health"
+    effect: "ALLOW"
+    pii_redaction_rules: ["SSN", "EIN", "IBAN", "CREDIT_CARD", "SALARY_NOTES", "EMAIL", "PHONE"]

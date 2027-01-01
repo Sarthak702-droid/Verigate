@@ -8,6 +8,7 @@ const OBO_CAPABLE_SYSTEMS = new Set(["salesforce", "netsuite", "hubspot", "mock_
  * RFC 8693 On-Behalf-Of (OBO) Token Delegation Service.
  * Performs live OAuth 2.0 Token Exchange HTTP calls when OBO_TOKEN_ENDPOINT is set,
  * or falls back cleanly to scoped group-gated least-privilege delegation metadata.
+ * Machine-to-machine service accounts (`svc:*`) ALWAYS emit `SCOPED_GROUP_SERVICE_ACCOUNT`.
  */
 @Injectable()
 export class OboDelegationService {
@@ -56,7 +57,11 @@ export class OboDelegationService {
     downstreamSystem: string,
     requestId: string,
   ): DelegationChain {
-    const supportsObo = OBO_CAPABLE_SYSTEMS.has(downstreamSystem);
+    const isServiceAccount =
+      principal.token_mode === "SCOPED_GROUP_SERVICE_ACCOUNT" ||
+      principal.sub.startsWith("svc:") ||
+      principal.email.startsWith("svc:");
+    const supportsObo = !isServiceAccount && OBO_CAPABLE_SYSTEMS.has(downstreamSystem);
     return {
       idp_provider: principal.idp_provider,
       issuer: principal.iss,

@@ -12,7 +12,7 @@
     "build:core": "pnpm --filter @verigate/shared-types build && pnpm --filter @verigate/demo-sandbox build && pnpm --filter @verigate/mcp-gateway build",
     "dev:gateway": "pnpm --filter @verigate/mcp-gateway start:dev",
     "dev:ui": "pnpm --filter @verigate/audit-ui dev",
-    "dev:mock-erp": "pnpm --filter @verigate/demo-sandbox start",
+    "dev:mock-erp": "pnpm --filter @verigate/demo-sandbox build && pnpm --filter @verigate/demo-sandbox start",
     "pins:generate": "node --experimental-strip-types scripts/generate-tool-pins.ts",
     "test": "pnpm --filter @verigate/mcp-gateway test",
     "verify:e2e": "node --experimental-strip-types scripts/verify-e2e-demo.ts",

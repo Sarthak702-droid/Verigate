@@ -53,6 +53,7 @@ interface ConsoleContextValue {
     decision: "APPROVED" | "REJECTED",
     approverEmail: string,
     reason?: string,
+    resolvedStatus?: string,
   ) => void;
   toggleToolTamperLocal: (toolName: string, nextVal: boolean) => void;
   sessionDelta: {
@@ -179,8 +180,14 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
       decision: "APPROVED" | "REJECTED",
       approverEmail: string,
       reason?: string,
+      resolvedStatus?: string,
     ) => {
-      localResolvedIdsRef.current.add(requestId);
+      const nextStatus =
+        resolvedStatus || (decision === "APPROVED" ? "EXECUTED" : "REJECTED");
+      // Only lock out local polling override once the request reaches a terminal state
+      if (nextStatus !== "EXECUTING") {
+        localResolvedIdsRef.current.add(requestId);
+      }
       const now = new Date().toISOString();
       const target = hitlRequests.find((r) => r.request_id === requestId);
       setHitlRequests((prev) =>
@@ -188,7 +195,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
           r.request_id === requestId
             ? {
                 ...r,
-                status: decision === "APPROVED" ? "EXECUTED" : "REJECTED",
+                status: nextStatus,
                 approver_principal: approverEmail,
                 decision_reason:
                   reason ||
@@ -199,12 +206,14 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
             : r,
         ),
       );
-      setSessionDelta((prev) => ({
-        ...prev,
-        extraApproved: prev.extraApproved + (decision === "APPROVED" ? 1 : 0),
-        extraRejected: prev.extraRejected + (decision === "REJECTED" ? 1 : 0),
-      }));
-      if (target) {
+      if (nextStatus !== "EXECUTING") {
+        setSessionDelta((prev) => ({
+          ...prev,
+          extraApproved: prev.extraApproved + (nextStatus === "EXECUTED" ? 1 : 0),
+          extraRejected: prev.extraRejected + (nextStatus === "REJECTED" ? 1 : 0),
+        }));
+      }
+      if (target && nextStatus !== "EXECUTING") {
         pushAuditEvent({
           event_id: `evt_hitl_${Date.now().toString(36).toUpperCase()}`,
           tenant_id: "org_satpathy_eu",

@@ -26,6 +26,7 @@ import { HmacSignerService } from "./hitl/hmac-signer.service";
 import { SlackCardAdapter } from "./hitl/slack-card.adapter";
 import { TeamsCardAdapter } from "./hitl/teams-card.adapter";
 import { HitlStateMachineService } from "./hitl/hitl-state-machine";
+import { HitlOutboxDispatcherService } from "./hitl/hitl-outbox-dispatcher.service";
 import { ApprovalWebhookController } from "./hitl/approval-webhook.controller";
 import { InternalBridgeController } from "./hitl/internal-bridge.controller";
 import { TwelveFieldLoggerService } from "./audit/twelve-field-logger.service";
@@ -74,6 +75,7 @@ import { MetricsController } from "./health/metrics.controller";
     SlackCardAdapter,
     TeamsCardAdapter,
     HitlStateMachineService,
+    HitlOutboxDispatcherService,
     TwelveFieldLoggerService,
     SiemExporterService,
     SiemWorkerService,

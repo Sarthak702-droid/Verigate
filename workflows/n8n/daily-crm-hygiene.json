@@ -2,21 +2,79 @@
   "name": "Verigate — Daily CRM Hygiene & Deal-Risk Digest",
   "nodes": [
     {
-      "parameters": { "rule": { "interval": [{ "field": "cronExpression", "expression": "0 8 * * 1-5" }] } },
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 8 * * 1-5"
+            }
+          ]
+        }
+      },
       "id": "cron-daily",
       "name": "Weekdays 08:00 UTC",
       "type": "n8n-nodes-base.scheduleTrigger",
       "typeVersion": 1.2,
-      "position": [240, 300]
+      "position": [
+        200,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_TOKEN_REFRESH_HELPER_WORKFLOW_ID",
+          "mode": "id"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "client_id": "n8n-hygiene-worker",
+            "scope": "mcp:read"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "client_id",
+              "displayName": "client_id",
+              "type": "string"
+            },
+            {
+              "id": "scope",
+              "displayName": "scope",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "id": "fetch-m2m-token",
+      "name": "Get Short-Lived M2M Token",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        440,
+        300
+      ]
     },
     {
       "parameters": {
         "method": "POST",
-        "url": "={{$env.MCP_GATEWAY_URL}}/mcp",
+        "url": "http://mcp-gateway:3100/mcp",
+        "authentication": "none",
         "sendHeaders": true,
         "headerParameters": {
           "parameters": [
-            { "name": "Authorization", "value": "=Bearer {{$env.N8N_SCOPED_JWT}}" }
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + $json.access_token }}"
+            }
           ]
         },
         "sendBody": true,
@@ -27,13 +85,37 @@
       "name": "Fetch Overdue Accounts (PII Scrubbed)",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [520, 300]
+      "position": [
+        700,
+        300
+      ]
     }
   ],
   "connections": {
     "Weekdays 08:00 UTC": {
-      "main": [[{ "node": "Fetch Overdue Accounts (PII Scrubbed)", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Get Short-Lived M2M Token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Short-Lived M2M Token": {
+      "main": [
+        [
+          {
+            "node": "Fetch Overdue Accounts (PII Scrubbed)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     }
   },
-  "settings": { "executionOrder": "v1" }
+  "settings": {
+    "executionOrder": "v1"
+  }
 }
