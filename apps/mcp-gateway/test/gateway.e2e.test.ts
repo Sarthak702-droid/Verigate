@@ -63,7 +63,7 @@ describe("Verigate 6-Layer Zero-Trust MCP Gateway Full Production E2E", () => {
     if (app) await app.close();
   });
 
-  it("exposes RFC 9470 & RFC 8414 OAuth 2.1 metadata, federated SSO helper & health checks", async () => {
+  it("exposes RFC 9728 & RFC 8414 OAuth 2.1 metadata, blocks CIMD SSRF & gates demo grant in prod", async () => {
     const res1 = await fetch(`${baseUrl}/.well-known/oauth-protected-resource`);
     assert.equal(res1.status, 200);
     const meta1 = (await res1.json()) as any;
@@ -83,6 +83,34 @@ describe("Verigate 6-Layer Zero-Trust MCP Gateway Full Production E2E", () => {
     const ready = await fetch(`${baseUrl}/health/ready`);
     const readyJson = (await ready.json()) as any;
     assert.equal(readyJson.pinned_tools_count, 8);
+    assert.equal(meta1.idp_federation.rfc_standard, "RFC 9728");
+
+    // Block SSRF CIMD URLs (IMDS, loopback, localhost, http)
+    for (const badClient of [
+      "https://169.254.169.254/latest/meta-data/",
+      "https://127.0.0.1/client.json",
+      "https://localhost/client.json",
+      "http://example.com/client.json",
+    ]) {
+      const ssrf = await fetch(
+        `${baseUrl}/oauth/authorize?client_id=${encodeURIComponent(badClient)}&code_challenge=abc123&code_challenge_method=S256`,
+      );
+      assert.equal(ssrf.status, 400);
+    }
+
+    // Block demo_pkce_sandbox grant when NODE_ENV=production
+    const prevEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    try {
+      const demoRes = await fetch(`${baseUrl}/oauth/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ grant_type: "demo_pkce_sandbox", persona: "sales-ops" }),
+      });
+      assert.equal(demoRes.status, 403);
+    } finally {
+      process.env.NODE_ENV = prevEnv;
+    }
   });
 
   it("blocks unauthenticated POST/GET/DELETE /mcp, untrusted Origin, cross-user session hijack & RL wipe", async () => {
