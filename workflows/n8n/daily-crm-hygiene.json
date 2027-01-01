@@ -2,7 +2,11 @@
   "name": "Verigate — Daily CRM Hygiene & Deal-Risk Digest",
   "nodes": [
     {
-      "parameters": { "rule": { "interval": [{ "field": "cronExpression", "expression": "0 8 * * 1-5" }] } },
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "cronExpression", "expression": "0 8 * * 1-5" }]
+        }
+      },
       "id": "cron-daily",
       "name": "Weekdays 08:00 UTC",
       "type": "n8n-nodes-base.scheduleTrigger",
@@ -12,13 +16,9 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "={{$env.MCP_GATEWAY_URL}}/mcp",
-        "sendHeaders": true,
-        "headerParameters": {
-          "parameters": [
-            { "name": "Authorization", "value": "=Bearer {{$env.N8N_SCOPED_JWT}}" }
-          ]
-        },
+        "url": "http://mcp-gateway:3100/mcp",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
         "sendBody": true,
         "specifyBody": "json",
         "jsonBody": "{\"jsonrpc\":\"2.0\",\"id\":\"crm-digest\",\"method\":\"tools/call\",\"params\":{\"name\":\"crm.get_overdue_accounts\",\"arguments\":{\"min_overdue_usd\":25000,\"limit\":25}}}"
@@ -27,7 +27,12 @@
       "name": "Fetch Overdue Accounts (PII Scrubbed)",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [520, 300]
+      "position": [520, 300],
+      "credentials": {
+        "httpBearerAuth": {
+          "name": "Verigate MCP Scoped JWT"
+        }
+      }
     }
   ],
   "connections": {

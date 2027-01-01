@@ -30,6 +30,7 @@ export interface GatewayConfig {
   slackApprovalChannel: string;
   teamsWebhookUrl: string;
   n8nHitlExecuteWebhookUrl: string;
+  hitlExecutionMode: "n8n" | "in_process";
   siemWebhookUrl: string;
   siemWebhookToken: string;
   presidioNerUrl: string;
@@ -99,6 +100,14 @@ export class GatewayConfigService {
       slackApprovalChannel: process.env.SLACK_APPROVAL_CHANNEL || "#ai-approvals",
       teamsWebhookUrl: process.env.TEAMS_WEBHOOK_URL || "",
       n8nHitlExecuteWebhookUrl: process.env.N8N_HITL_EXECUTE_WEBHOOK_URL || "",
+      hitlExecutionMode:
+        process.env.HITL_EXECUTION_MODE === "n8n"
+          ? "n8n"
+          : process.env.HITL_EXECUTION_MODE === "in_process"
+            ? "in_process"
+            : process.env.N8N_HITL_EXECUTE_WEBHOOK_URL
+              ? "n8n"
+              : "in_process",
       siemWebhookUrl: process.env.SIEM_WEBHOOK_URL || "",
       siemWebhookToken: process.env.SIEM_WEBHOOK_TOKEN || "",
       presidioNerUrl: process.env.PRESIDIO_NER_URL || "",

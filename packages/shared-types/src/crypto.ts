@@ -43,24 +43,23 @@ export function computeCanonicalToolSha256(toolDefinition: unknown): string {
   return sha256Hex(canonicalizeJson(toolDefinition));
 }
 
+export interface HitlCanonicalPayloadParams {
+  tenantId?: string;
+  requestId: string;
+  toolName: string;
+  canonicalArgsHash: string;
+  requesterPrincipal: string;
+  policyVersion: string;
+  expiresAt: string;
+  keyId?: string;
+}
+
 /**
- * Collision-free HMAC-SHA256 over RFC 8785 canonical JSON (eliminates delimiter
- * ambiguity present in string concatenation / pipe-joined payloads).
+ * Builds the deterministic RFC 8785 canonical JSON string signed by HITL_HMAC_SECRET
+ * and verified downstream by n8n Crypto / timingSafeEqual nodes.
  */
-export function computeHitlPayloadHmac(
-  params: {
-    tenantId?: string;
-    requestId: string;
-    toolName: string;
-    canonicalArgsHash: string;
-    requesterPrincipal: string;
-    policyVersion: string;
-    expiresAt: string;
-    keyId?: string;
-  },
-  secret: string,
-): string {
-  const canonicalPayload = canonicalizeJson({
+export function buildHitlCanonicalPayload(params: HitlCanonicalPayloadParams): string {
+  return canonicalizeJson({
     v: 2,
     tenant_id: params.tenantId || "default",
     key_id: params.keyId || "k1",
@@ -71,5 +70,15 @@ export function computeHitlPayloadHmac(
     policy_version: params.policyVersion,
     expires_at: params.expiresAt,
   });
-  return hmacSha256Hex(canonicalPayload, secret);
+}
+
+/**
+ * Collision-free HMAC-SHA256 over RFC 8785 canonical JSON (eliminates delimiter
+ * ambiguity present in string concatenation / pipe-joined payloads).
+ */
+export function computeHitlPayloadHmac(
+  params: HitlCanonicalPayloadParams,
+  secret: string,
+): string {
+  return hmacSha256Hex(buildHitlCanonicalPayload(params), secret);
 }

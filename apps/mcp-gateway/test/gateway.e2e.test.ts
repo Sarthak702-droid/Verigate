@@ -667,4 +667,145 @@ describe("Verigate 6-Layer Zero-Trust MCP Gateway Full Production E2E", () => {
     assert.ok(logsBody.events.length > 0);
     assert.ok(Boolean(logsBody.events[0].request_correlation_id));
   });
+
+  it("dispatches signed canonical_payload to n8n when HITL_EXECUTION_MODE=n8n and fails closed on non-2xx", async () => {
+    const cfg = app.get(GatewayConfigService);
+    const prevMode = cfg.config.hitlExecutionMode;
+    const prevUrl = cfg.config.n8nHitlExecuteWebhookUrl;
+
+    const state: { body: Record<string, unknown> | null; secret: string; status: number } = {
+      body: null,
+      secret: "",
+      status: 200,
+    };
+
+    const { createServer } = await import("node:http");
+    const mockN8n = createServer((req, res) => {
+      state.secret = String(req.headers["x-internal-bridge-secret"] || "");
+      let raw = "";
+      req.on("data", (chunk) => (raw += chunk));
+      req.on("end", () => {
+        state.body = JSON.parse(raw || "{}");
+        res.writeHead(state.status, { "Content-Type": "application/json" });
+        res.end(
+          state.status === 200
+            ? JSON.stringify({ ok: true, dispatched_via: "n8n-mock" })
+            : state.status === 201
+              ? "{invalid-json"
+              : JSON.stringify({ error: "downstream error" }),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => mockN8n.listen(0, "127.0.0.1", () => resolve()));
+    const n8nPort = (mockN8n.address() as { port: number }).port;
+
+    try {
+      cfg.config.hitlExecutionMode = "n8n";
+      cfg.config.n8nHitlExecuteWebhookUrl = `http://127.0.0.1:${n8nPort}/webhook/verigate-hitl-execute`;
+
+      const salesToken = await getPkceToken("sales-ops");
+      const req1 = await postMcp(
+        {
+          jsonrpc: "2.0",
+          id: "hitl-n8n-1",
+          method: "tools/call",
+          params: {
+            name: "erp.issue_credit_memo",
+            arguments: {
+              account_name: "Acme Corp",
+              invoice_id: "INV-9001",
+              amount_usd: 1500,
+              new_status: "credited",
+              reason: "n8n dispatch test",
+            },
+          },
+        },
+        salesToken,
+      );
+      const id1 = req1.json.result.request_id as string;
+      const approve1 = await fetch(`${baseUrl}/api/v1/hitl/requests/${id1}/decide`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ decision: "APPROVED", approver_persona: "finance-manager" }),
+      });
+      assert.equal(approve1.status, 200);
+      const body1 = (await approve1.json()) as any;
+      assert.equal(body1.request.status, "EXECUTED");
+      assert.equal(body1.executionResult.dispatched_via, "n8n-mock");
+      assert.equal(state.secret, cfg.config.internalBridgeSecret);
+      assert.ok(state.body && typeof state.body.canonical_payload === "string");
+      assert.equal(
+        hmacSha256Hex(String(state.body.canonical_payload), cfg.config.hitlHmacSecret),
+        state.body.payload_hmac_sha256,
+      );
+      assert.equal((state.body.arguments as any).invoice_id, "INV-9001");
+      assert.equal((state.body.arguments as any).amount_usd, 1500);
+      assert.ok(String(state.body.idempotency_key || "").startsWith(`hitl:${id1}:`));
+
+      // Ambiguous 2xx with unreadable/invalid JSON body stays EXECUTING (202), never EXECUTED
+      state.status = 201;
+      const reqAmbiguous = await postMcp(
+        {
+          jsonrpc: "2.0",
+          id: "hitl-n8n-amb",
+          method: "tools/call",
+          params: {
+            name: "erp.issue_credit_memo",
+            arguments: {
+              account_name: "Acme Corp",
+              invoice_id: "INV-9003",
+              amount_usd: 500,
+              new_status: "credited",
+              reason: "n8n ambiguous body test",
+            },
+          },
+        },
+        salesToken,
+      );
+      const idAmb = reqAmbiguous.json.result.request_id as string;
+      const approveAmb = await fetch(`${baseUrl}/api/v1/hitl/requests/${idAmb}/decide`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ decision: "APPROVED", approver_persona: "finance-manager" }),
+      });
+      assert.equal(approveAmb.status, 202);
+      const bodyAmb = (await approveAmb.json()) as any;
+      assert.equal(bodyAmb.request.status, "EXECUTING");
+      assert.equal(bodyAmb.errorCode, "EXECUTION_PENDING_RECONCILIATION");
+
+      // Fail-closed when n8n webhook returns 502
+      state.status = 502;
+      const req2 = await postMcp(
+        {
+          jsonrpc: "2.0",
+          id: "hitl-n8n-2",
+          method: "tools/call",
+          params: {
+            name: "erp.issue_credit_memo",
+            arguments: {
+              account_name: "Acme Corp",
+              invoice_id: "INV-9002",
+              amount_usd: 900,
+              new_status: "credited",
+              reason: "n8n fail-closed test",
+            },
+          },
+        },
+        salesToken,
+      );
+      const id2 = req2.json.result.request_id as string;
+      const approve2 = await fetch(`${baseUrl}/api/v1/hitl/requests/${id2}/decide`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ decision: "APPROVED", approver_persona: "finance-manager" }),
+      });
+      assert.equal(approve2.status, 500);
+      const body2 = (await approve2.json()) as any;
+      assert.equal(body2.request.status, "FAILED");
+    } finally {
+      cfg.config.hitlExecutionMode = prevMode;
+      cfg.config.n8nHitlExecuteWebhookUrl = prevUrl;
+      await new Promise<void>((resolve) => mockN8n.close(() => resolve()));
+    }
+  });
 });

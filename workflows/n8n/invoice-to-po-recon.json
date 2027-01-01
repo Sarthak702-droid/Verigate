@@ -2,7 +2,11 @@
   "name": "Verigate — Invoice-to-PO Reconciliation",
   "nodes": [
     {
-      "parameters": { "rule": { "interval": [{ "field": "hours", "hoursInterval": 4 }] } },
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "hours", "hoursInterval": 4 }]
+        }
+      },
       "id": "cron-recon",
       "name": "Every 4 Hours",
       "type": "n8n-nodes-base.scheduleTrigger",
@@ -12,13 +16,9 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "={{$env.MCP_GATEWAY_URL}}/mcp",
-        "sendHeaders": true,
-        "headerParameters": {
-          "parameters": [
-            { "name": "Authorization", "value": "=Bearer {{$env.N8N_SCOPED_JWT}}" }
-          ]
-        },
+        "url": "http://mcp-gateway:3100/mcp",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
         "sendBody": true,
         "specifyBody": "json",
         "jsonBody": "{\"jsonrpc\":\"2.0\",\"id\":\"inv-recon\",\"method\":\"tools/call\",\"params\":{\"name\":\"erp.get_open_invoices\",\"arguments\":{\"status\":\"OVERDUE\",\"limit\":25}}}"
@@ -27,7 +27,12 @@
       "name": "Pull Open Invoices (Cap 25)",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [520, 300]
+      "position": [520, 300],
+      "credentials": {
+        "httpBearerAuth": {
+          "name": "Verigate MCP Scoped JWT"
+        }
+      }
     }
   ],
   "connections": {

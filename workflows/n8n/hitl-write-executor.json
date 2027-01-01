@@ -1,10 +1,11 @@
 {
-  "name": "Verigate — HITL Write Executor (Post-Approval ERP Sync)",
+  "name": "Verigate \u2014 HITL Write Executor (Post-Approval ERP Sync)",
   "nodes": [
     {
       "parameters": {
         "httpMethod": "POST",
         "path": "verigate-hitl-execute",
+        "authentication": "headerAuth",
         "responseMode": "lastNode",
         "options": {}
       },
@@ -12,27 +13,66 @@
       "name": "HITL Approval Webhook",
       "type": "n8n-nodes-base.webhook",
       "typeVersion": 2,
-      "position": [240, 300]
+      "position": [
+        200,
+        300
+      ],
+      "webhookId": "verigate-hitl-execute",
+      "credentials": {
+        "httpHeaderAuth": {
+          "name": "Verigate Internal Bridge Secret"
+        }
+      }
     },
     {
       "parameters": {
-        "jsCode": "const crypto = require('crypto');\nconst input = $input.first().json;\nconst headers = input.headers || {};\nconst body = input.body || input;\nconst bridgeSecret = process.env.INTERNAL_BRIDGE_SECRET || '';\nconst hmacSecret = process.env.HITL_HMAC_SECRET || '';\nconst providedBridge = String(headers['x-internal-bridge-secret'] || '');\nconst safeEqual = (a, b) => {\n  const ba = Buffer.from(a, 'utf8');\n  const bb = Buffer.from(b, 'utf8');\n  return ba.length === bb.length && ba.length > 0 && crypto.timingSafeEqual(ba, bb);\n};\nif (!bridgeSecret || !safeEqual(providedBridge, bridgeSecret)) {\n  throw new Error('Unauthorized internal bridge call');\n}\nif (!body.request_id || !body.payload_hmac_sha256 || !body.canonical_payload) {\n  throw new Error('Missing cryptographic approval signature or canonical payload');\n}\nif (!hmacSecret) {\n  throw new Error('HITL_HMAC_SECRET not configured');\n}\nconst expected = crypto.createHmac('sha256', hmacSecret).update(String(body.canonical_payload)).digest('hex');\nif (!safeEqual(String(body.payload_hmac_sha256), expected)) {\n  throw new Error('Invalid HITL HMAC-SHA256 approval signature');\n}\nreturn [{ json: { request_id: body.request_id, tool_name: body.tool_name, approver: body.approver_principal, verified: true, verified_at: new Date().toISOString() } }];"
+        "action": "hmac",
+        "binaryData": false,
+        "type": "SHA256",
+        "value": "={{ ($json.body || $json).canonical_payload || '' }}",
+        "dataPropertyName": "expected_hmac_sha256",
+        "encoding": "hex"
+      },
+      "id": "compute-hmac",
+      "name": "Compute Expected HMAC",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        440,
+        300
+      ],
+      "credentials": {
+        "crypto": {
+          "name": "Verigate HITL HMAC Secret"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst canonicalize = (v) => {\n  if (v === null || typeof v !== 'object') return JSON.stringify(v);\n  if (Array.isArray(v)) return '[' + v.map(canonicalize).join(',') + ']';\n  const keys = Object.keys(v).filter((k) => v[k] !== undefined).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));\n  return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalize(v[k])).join(',') + '}';\n};\nconst input = $input.first().json;\nconst body = input.body || input;\nconst expected = String(input.expected_hmac_sha256 || '');\nconst provided = String(body.payload_hmac_sha256 || '');\nconst safeEqual = (a, b) => {\n  const ba = Buffer.from(a, 'utf8');\n  const bb = Buffer.from(b, 'utf8');\n  return ba.length === bb.length && ba.length > 0 && crypto.timingSafeEqual(ba, bb);\n};\nif (!body.request_id || !provided || !body.canonical_payload) {\n  throw new Error('Missing cryptographic approval signature or canonical payload');\n}\nif (!expected || !safeEqual(provided, expected)) {\n  throw new Error('Invalid HITL HMAC-SHA256 approval signature');\n}\nconst canonical = JSON.parse(String(body.canonical_payload));\nif (canonical.request_id !== body.request_id || canonical.tool_name !== body.tool_name) {\n  throw new Error('Signed canonical_payload does not match request_id or tool_name');\n}\nconst args = body.arguments && typeof body.arguments === 'object' && !Array.isArray(body.arguments) ? body.arguments : null;\nif (!args) {\n  throw new Error('Missing approved arguments object');\n}\nconst argsHash = crypto.createHash('sha256').update(canonicalize(args), 'utf8').digest('hex');\nif (!safeEqual(argsHash, String(canonical.canonical_args_hash || ''))) {\n  throw new Error('Approved arguments hash does not match signed canonical_args_hash');\n}\nconst idempotencyKey = `hitl:${canonical.request_id}:${expected.slice(0, 12)}`;\nreturn [{ json: { ...args, request_id: canonical.request_id, idempotency_key: idempotencyKey, tool_name: canonical.tool_name, approver: body.approver_principal, verified: true, verified_at: new Date().toISOString() } }];"
       },
       "id": "verify-hmac",
       "name": "Verify Approval Signature",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [500, 300]
+      "position": [
+        680,
+        300
+      ]
     },
     {
       "parameters": {
         "method": "POST",
-        "url": "={{$env.MOCK_ERP_URL}}/api/credit-memo",
+        "url": "http://mock-erp:4100/api/credit-memo",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
         "sendHeaders": true,
         "headerParameters": {
           "parameters": [
-            { "name": "X-Idempotency-Key", "value": "={{$json.request_id}}" },
-            { "name": "X-Internal-Bridge-Secret", "value": "={{$env.INTERNAL_BRIDGE_SECRET}}" }
+            {
+              "name": "X-Idempotency-Key",
+              "value": "={{$json.idempotency_key || $json.request_id}}"
+            }
           ]
         },
         "sendBody": true,
@@ -43,16 +83,53 @@
       "name": "Execute Governed ERP Write",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [760, 300]
+      "position": [
+        940,
+        300
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "name": "Verigate Internal Bridge Secret"
+        }
+      }
     }
   ],
   "connections": {
     "HITL Approval Webhook": {
-      "main": [[{ "node": "Verify Approval Signature", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Compute Expected HMAC",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compute Expected HMAC": {
+      "main": [
+        [
+          {
+            "node": "Verify Approval Signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Verify Approval Signature": {
-      "main": [[{ "node": "Execute Governed ERP Write", "type": "main", "index": 0 }]]
+      "main": [
+        [
+          {
+            "node": "Execute Governed ERP Write",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     }
   },
-  "settings": { "executionOrder": "v1" }
+  "settings": {
+    "executionOrder": "v1"
+  }
 }

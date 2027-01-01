@@ -1,6 +1,7 @@
 import { Injectable, Logger } from "@nestjs/common";
 import { randomBytes, randomUUID } from "node:crypto";
 import {
+  buildHitlCanonicalPayload,
   canonicalizeJson,
   sha256Hex,
   type HitlApprovalRequest,
@@ -341,30 +342,104 @@ export class HitlStateMachineService {
       req.status = "EXECUTING";
       await this.store.saveHitlRequest(req);
 
+      const idempotencyKey = `hitl:${req.request_id}:${req.payload_hmac_sha256.slice(0, 12)}`;
       let executionResult: Record<string, unknown>;
       try {
-        if (this.cfg.config.n8nHitlExecuteWebhookUrl) {
-          void fetch(this.cfg.config.n8nHitlExecuteWebhookUrl, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "X-Internal-Bridge-Secret": this.cfg.config.internalBridgeSecret,
-            },
-            body: JSON.stringify({
-              request_id: req.request_id,
-              tool_name: req.tool_name,
-              payload_hmac_sha256: req.payload_hmac_sha256,
-              approver_principal: params.approverPrincipal,
-            }),
-            signal: AbortSignal.timeout(2500),
-          }).catch(() => {});
-        }
+        if (this.cfg.config.hitlExecutionMode === "n8n") {
+          const webhookUrl = this.cfg.config.n8nHitlExecuteWebhookUrl;
+          if (!webhookUrl) {
+            throw new Error(
+              "HITL_EXECUTION_MODE=n8n requires N8N_HITL_EXECUTE_WEBHOOK_URL to be configured.",
+            );
+          }
+          const canonicalPayload = buildHitlCanonicalPayload({
+            tenantId: req.tenant_id,
+            keyId: req.hmac_key_id || "k1",
+            requestId: req.request_id,
+            toolName: req.tool_name,
+            canonicalArgsHash,
+            requesterPrincipal: req.requester_principal,
+            policyVersion: req.policy_id_version,
+            expiresAt: req.expires_at,
+          });
 
-        executionResult = await this.connector.executeApprovedWrite(
-          req.tool_name,
-          decryptedArgs,
-          `hitl:${req.request_id}:${req.payload_hmac_sha256.slice(0, 12)}`,
-        );
+          let res: Response;
+          try {
+            res = await fetch(webhookUrl, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "X-Internal-Bridge-Secret": this.cfg.config.internalBridgeSecret,
+              },
+              body: JSON.stringify({
+                request_id: req.request_id,
+                tool_name: req.tool_name,
+                arguments: decryptedArgs,
+                payload_hmac_sha256: req.payload_hmac_sha256,
+                canonical_payload: canonicalPayload,
+                approver_principal: params.approverPrincipal,
+                idempotency_key: idempotencyKey,
+              }),
+              signal: AbortSignal.timeout(5000),
+            });
+          } catch (transportErr) {
+            // Timeout/connection drop after dispatch is ambiguous: keep EXECUTING for reconciliation
+            req.decision_reason = `Ambiguous n8n dispatch outcome (${transportErr instanceof Error ? transportErr.message : transportErr}); reconcile with idempotency key ${idempotencyKey}.`;
+            await this.store.saveHitlRequest(req);
+            this.emitResolution(req);
+            return {
+              ok: true,
+              httpStatus: 202,
+              errorCode: "EXECUTION_PENDING_RECONCILIATION",
+              message: req.decision_reason,
+              request: req,
+            };
+          }
+
+          if (!res.ok) {
+            const errText = await res.text().catch(() => "");
+            throw new Error(
+              `n8n HITL webhook returned HTTP ${res.status}${errText ? `: ${errText.slice(0, 200)}` : ""}`,
+            );
+          }
+
+          let parsedBody: unknown;
+          try {
+            const rawText = await res.text();
+            if (!rawText.trim()) {
+              throw new Error("empty completion body");
+            }
+            parsedBody = JSON.parse(rawText);
+          } catch (readErr) {
+            // HTTP 200 with unreadable/empty/invalid JSON is ambiguous — never manufacture ok: true
+            req.decision_reason = `Ambiguous n8n completion response (${readErr instanceof Error ? readErr.message : readErr}); reconcile with idempotency key ${idempotencyKey}.`;
+            await this.store.saveHitlRequest(req);
+            this.emitResolution(req);
+            return {
+              ok: true,
+              httpStatus: 202,
+              errorCode: "EXECUTION_PENDING_RECONCILIATION",
+              message: req.decision_reason,
+              request: req,
+            };
+          }
+
+          if (
+            !parsedBody ||
+            typeof parsedBody !== "object" ||
+            Array.isArray(parsedBody) ||
+            (parsedBody as Record<string, unknown>).ok !== true
+          ) {
+            throw new Error("n8n HITL webhook returned an invalid or unsuccessful completion payload.");
+          }
+          executionResult = parsedBody as Record<string, unknown>;
+        } else {
+          executionResult = await this.connector.executeApprovedWrite(
+            req.tool_name,
+            decryptedArgs,
+            idempotencyKey,
+          );
+        }
         req.status = "EXECUTED";
         req.executed_at = new Date().toISOString();
         await this.store.saveHitlRequest(req);

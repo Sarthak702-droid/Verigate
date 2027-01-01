@@ -2,7 +2,11 @@
   "name": "Verigate — Inbox-to-ERP Order Parser",
   "nodes": [
     {
-      "parameters": { "rule": { "interval": [{ "field": "minutes", "minutesInterval": 15 }] } },
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "minutes", "minutesInterval": 15 }]
+        }
+      },
       "id": "schedule-inbox",
       "name": "Every 15 Minutes",
       "type": "n8n-nodes-base.scheduleTrigger",
@@ -12,11 +16,12 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "={{$env.MCP_GATEWAY_URL}}/mcp",
+        "url": "http://mcp-gateway:3100/mcp",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
         "sendHeaders": true,
         "headerParameters": {
           "parameters": [
-            { "name": "Authorization", "value": "=Bearer {{$env.N8N_SCOPED_JWT}}" },
             { "name": "Content-Type", "value": "application/json" }
           ]
         },
@@ -28,7 +33,12 @@
       "name": "Call Governed MCP Gateway",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [520, 300]
+      "position": [520, 300],
+      "credentials": {
+        "httpBearerAuth": {
+          "name": "Verigate MCP Scoped JWT"
+        }
+      }
     }
   ],
   "connections": {
