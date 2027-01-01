@@ -54,7 +54,9 @@ export type RbacPolicyRule = z.infer<typeof RbacPolicyRuleSchema>;
 export const HitlStatusSchema = z.enum([
   "PENDING",
   "APPROVED",
+  "EXECUTING",
   "REJECTED",
+  "CANCELLED",
   "EXPIRED",
   "EXECUTED",
   "FAILED",
@@ -75,7 +77,9 @@ export interface HitlApprovalRequest {
   blast_radius_summary: string;
   payload_hmac_sha256: string;
   status: HitlStatus;
-  channel: "SLACK" | "TEAMS";
+  channel: "SLACK" | "TEAMS" | "MAGIC_LINK";
+  hmac_key_id?: string;
+  expected_etag?: string | null;
   channel_message_ts: string | null;
   approver_principal: string | null;
   decision_reason: string | null;

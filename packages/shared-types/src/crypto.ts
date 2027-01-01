@@ -43,24 +43,33 @@ export function computeCanonicalToolSha256(toolDefinition: unknown): string {
   return sha256Hex(canonicalizeJson(toolDefinition));
 }
 
+/**
+ * Collision-free HMAC-SHA256 over RFC 8785 canonical JSON (eliminates delimiter
+ * ambiguity present in string concatenation / pipe-joined payloads).
+ */
 export function computeHitlPayloadHmac(
   params: {
+    tenantId?: string;
     requestId: string;
     toolName: string;
     canonicalArgsHash: string;
     requesterPrincipal: string;
     policyVersion: string;
     expiresAt: string;
+    keyId?: string;
   },
   secret: string,
 ): string {
-  const composite = [
-    params.requestId,
-    params.toolName,
-    params.canonicalArgsHash,
-    params.requesterPrincipal,
-    params.policyVersion,
-    params.expiresAt,
-  ].join("|");
-  return hmacSha256Hex(composite, secret);
+  const canonicalPayload = canonicalizeJson({
+    v: 2,
+    tenant_id: params.tenantId || "default",
+    key_id: params.keyId || "k1",
+    request_id: params.requestId,
+    tool_name: params.toolName,
+    canonical_args_hash: params.canonicalArgsHash,
+    requester_principal: params.requesterPrincipal,
+    policy_version: params.policyVersion,
+    expires_at: params.expiresAt,
+  });
+  return hmacSha256Hex(canonicalPayload, secret);
 }

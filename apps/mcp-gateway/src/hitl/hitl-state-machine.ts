@@ -1,5 +1,5 @@
 import { Injectable, Logger } from "@nestjs/common";
-import { randomInt, randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import {
   canonicalizeJson,
   sha256Hex,
@@ -54,6 +54,12 @@ export class HitlStateMachineService {
     }
   }
 
+  private generateRequestId(): string {
+    const day = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+    const suffix = randomBytes(4).toString("hex").toUpperCase();
+    return `REQ-${day}-${suffix}`;
+  }
+
   async proposeWrite(params: {
     principal: AuthenticatedPrincipal;
     tool: ToolManifestEntry;
@@ -67,11 +73,9 @@ export class HitlStateMachineService {
     slackCard: Record<string, unknown>;
     deliveredExternally: boolean;
   }> {
-    // Generate memorable #REQ-XXXX ID
-    let reqId = `REQ-${randomInt(1000, 9999)}`;
-    if (this.store.getHitlRequest(reqId)) {
-      reqId = `REQ-${randomInt(10000, 99999)}`;
-    }
+    const reqId = this.generateRequestId();
+    const tenantId = this.cfg.config.defaultTenantId;
+    const hmacKeyId = "k1";
 
     const preview = await this.connector.buildDiffPreview(params.tool.tool_name, params.args);
     const createdAt = new Date().toISOString();
@@ -81,6 +85,8 @@ export class HitlStateMachineService {
     const canonicalArgsHash = sha256Hex(canonicalizeJson(params.args));
 
     const payloadHmac = this.signer.signPayload({
+      tenantId,
+      keyId: hmacKeyId,
       requestId: reqId,
       toolName: params.tool.tool_name,
       canonicalArgsHash,
@@ -91,7 +97,7 @@ export class HitlStateMachineService {
 
     const request: HitlApprovalRequest = {
       request_id: reqId,
-      tenant_id: this.cfg.config.defaultTenantId,
+      tenant_id: tenantId,
       requester_principal: params.principal.email,
       agent_client_id: params.principal.client_id,
       tool_name: params.tool.tool_name,
@@ -102,6 +108,8 @@ export class HitlStateMachineService {
       diff_preview_json: preview.diff,
       blast_radius_summary: preview.blastRadius,
       payload_hmac_sha256: payloadHmac,
+      hmac_key_id: hmacKeyId,
+      expected_etag: sha256Hex(canonicalizeJson(preview.diff)),
       status: "PENDING",
       channel: "SLACK",
       channel_message_ts: null,
@@ -113,6 +121,9 @@ export class HitlStateMachineService {
       decided_at: null,
       executed_at: null,
     };
+
+    // Persist BEFORE dispatching external Slack/Teams card to prevent orphaned cards & 404 click races
+    await this.store.saveHitlRequest(request);
 
     const dispatched = await this.slack.dispatchCard(request);
     request.channel_message_ts = dispatched.ts;
@@ -133,12 +144,13 @@ export class HitlStateMachineService {
     approverGroups: string[];
     reason?: string;
     providedHmac?: string;
+    requireProvidedHmac?: boolean;
   }): Promise<DecisionOutcome> {
     const start = Date.now();
     const lockKey = `hitl:lock:${params.requestId}`;
     const lockToken = randomUUID();
 
-    if (!this.store.acquireLock(lockKey, lockToken, 60)) {
+    if (!this.store.acquireLock(lockKey, lockToken, 120)) {
       return {
         ok: false,
         httpStatus: 409,
@@ -163,7 +175,7 @@ export class HitlStateMachineService {
           ok: false,
           httpStatus: 409,
           errorCode: "HITL_EXPIRED_OR_DECIDED",
-          message: `Approval request ${params.requestId} already transitioned to terminal state ${req.status}.`,
+          message: `Approval request ${params.requestId} already transitioned to state ${req.status}.`,
           request: req,
         };
       }
@@ -183,13 +195,23 @@ export class HitlStateMachineService {
         };
       }
 
+      if (params.requireProvidedHmac && !params.providedHmac) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          errorCode: "INVALID_SIGNATURE",
+          message: `Missing payload HMAC signature for ${params.requestId}.`,
+        };
+      }
+
       // Separation of Duties (SoD): requester can NEVER approve their own write action
       if (
         params.decision === "APPROVED" &&
-        params.approverPrincipal.toLowerCase() === req.requester_principal.toLowerCase()
+        params.approverPrincipal.trim().toLowerCase() ===
+          req.requester_principal.trim().toLowerCase()
       ) {
         await this.audit.log({
-          agent_client_id: "hitl-slack-callback",
+          agent_client_id: "hitl-callback",
           human_principal: params.approverPrincipal,
           delegation_chain: {
             idp_provider: this.cfg.config.idpProvider,
@@ -236,11 +258,13 @@ export class HitlStateMachineService {
         };
       }
 
-      // Decrypt & re-verify HMAC-SHA256 payload integrity
+      // Decrypt & re-verify canonical JSON HMAC-SHA256 payload integrity
       const decryptedArgs = this.signer.decryptArgs(req.args_encrypted_payload);
       const canonicalArgsHash = sha256Hex(canonicalizeJson(decryptedArgs));
       const hmacOk = this.signer.verifyPayload(
         {
+          tenantId: req.tenant_id,
+          keyId: req.hmac_key_id || "k1",
           requestId: req.request_id,
           toolName: req.tool_name,
           canonicalArgsHash,
@@ -280,7 +304,7 @@ export class HitlStateMachineService {
               email: params.approverPrincipal,
               name: params.approverPrincipal,
               groups: params.approverGroups,
-              client_id: "slack-hitl-card",
+              client_id: "hitl-callback-card",
               scope: "hitl:reject",
               iss: this.cfg.config.oauthIssuer,
               aud: this.cfg.config.oauthAudience,
@@ -311,13 +335,14 @@ export class HitlStateMachineService {
         };
       }
 
-      // Transition PENDING -> APPROVED -> EXECUTED (or FAILED)
+      // Atomic FSM transitions: PENDING -> APPROVED -> EXECUTING -> EXECUTED | FAILED
       req.status = "APPROVED";
+      await this.store.saveHitlRequest(req);
+      req.status = "EXECUTING";
       await this.store.saveHitlRequest(req);
 
       let executionResult: Record<string, unknown>;
       try {
-        // Optional n8n webhook dispatch for production workflows
         if (this.cfg.config.n8nHitlExecuteWebhookUrl) {
           void fetch(this.cfg.config.n8nHitlExecuteWebhookUrl, {
             method: "POST",
@@ -375,7 +400,7 @@ export class HitlStateMachineService {
         normalized_action: "EXECUTE_WRITE",
         policy_id_version: req.policy_id_version,
         allow_deny: "ALLOW",
-        decision_reason: `HITL ${req.request_id} cryptographically approved by ${params.approverPrincipal} and executed.`,
+        decision_reason: `HITL ${req.request_id} approved by ${params.approverPrincipal} (requester: ${req.requester_principal}) and executed.`,
         execution_outcome: "SUCCESS",
         latency_ms: Date.now() - start,
         records_impacted_count: 1,

@@ -15,6 +15,8 @@ export class HmacSignerService {
   }
 
   signPayload(params: {
+    tenantId?: string;
+    keyId?: string;
     requestId: string;
     toolName: string;
     canonicalArgsHash: string;
@@ -27,6 +29,8 @@ export class HmacSignerService {
 
   verifyPayload(
     params: {
+      tenantId?: string;
+      keyId?: string;
       requestId: string;
       toolName: string;
       canonicalArgsHash: string;
