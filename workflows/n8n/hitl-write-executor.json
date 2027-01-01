@@ -16,7 +16,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const body = $input.first().json.body || $input.first().json;\nif (!body.request_id || !body.payload_hmac_sha256) {\n  throw new Error('Missing cryptographic approval signature');\n}\nreturn [{ json: { request_id: body.request_id, tool_name: body.tool_name, approver: body.approver_principal, verified: true, verified_at: new Date().toISOString() } }];"
+        "jsCode": "const crypto = require('crypto');\nconst input = $input.first().json;\nconst headers = input.headers || {};\nconst body = input.body || input;\nconst bridgeSecret = process.env.INTERNAL_BRIDGE_SECRET || '';\nconst hmacSecret = process.env.HITL_HMAC_SECRET || '';\nconst providedBridge = String(headers['x-internal-bridge-secret'] || '');\nconst safeEqual = (a, b) => {\n  const ba = Buffer.from(a, 'utf8');\n  const bb = Buffer.from(b, 'utf8');\n  return ba.length === bb.length && ba.length > 0 && crypto.timingSafeEqual(ba, bb);\n};\nif (!bridgeSecret || !safeEqual(providedBridge, bridgeSecret)) {\n  throw new Error('Unauthorized internal bridge call');\n}\nif (!body.request_id || !body.payload_hmac_sha256 || !body.canonical_payload) {\n  throw new Error('Missing cryptographic approval signature or canonical payload');\n}\nif (!hmacSecret) {\n  throw new Error('HITL_HMAC_SECRET not configured');\n}\nconst expected = crypto.createHmac('sha256', hmacSecret).update(String(body.canonical_payload)).digest('hex');\nif (!safeEqual(String(body.payload_hmac_sha256), expected)) {\n  throw new Error('Invalid HITL HMAC-SHA256 approval signature');\n}\nreturn [{ json: { request_id: body.request_id, tool_name: body.tool_name, approver: body.approver_principal, verified: true, verified_at: new Date().toISOString() } }];"
       },
       "id": "verify-hmac",
       "name": "Verify Approval Signature",
@@ -31,7 +31,8 @@
         "sendHeaders": true,
         "headerParameters": {
           "parameters": [
-            { "name": "X-Idempotency-Key", "value": "={{$json.request_id}}" }
+            { "name": "X-Idempotency-Key", "value": "={{$json.request_id}}" },
+            { "name": "X-Internal-Bridge-Secret", "value": "={{$env.INTERNAL_BRIDGE_SECRET}}" }
           ]
         },
         "sendBody": true,

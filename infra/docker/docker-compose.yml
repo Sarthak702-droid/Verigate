@@ -3,6 +3,14 @@
 # Optional profiles:
 #   --profile tier3    -> ClickHouse + Qdrant private RAG
 #   --profile pii-ner  -> Microsoft Presidio local zero-egress NER analyzer
+#
+# PRODUCTION ISOLATION NOTE (Issue #10):
+#   - Gateway Valkey MUST run with `--maxmemory-policy noeviction`, TLS, and ACLs so
+#     HITL locks (`hitl:lock:*`), OAuth PKCE codes, and circuit breakers are NEVER evicted.
+#   - If running n8n in Queue Mode (BullMQ), deploy a SEPARATE dedicated Valkey/Redis instance
+#     for n8n queues so queue spikes never share blast radius with gateway security state.
+#   - Caddy binds host 80/443 inside the container; for unprivileged non-root Kubernetes pods,
+#     terminate on port 8443 behind the ingress LB or grant only CAP_NET_BIND_SERVICE.
 
 services:
   caddy:
@@ -49,21 +57,26 @@ services:
       CLICKHOUSE_USER: ${CLICKHOUSE_USER:-verigate}
       CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-verigate_ch_dev_pw}
       PRESIDIO_NER_URL: ${PRESIDIO_NER_URL:-}
-      TOOL_PIN_HMAC_SECRET: ${TOOL_PIN_HMAC_SECRET:-verigate-dev-tool-pin-secret-change-in-prod-32bytes}
-      HITL_HMAC_SECRET: ${HITL_HMAC_SECRET:-verigate-dev-hitl-hmac-secret-change-in-prod-32bytes}
-      HITL_PAYLOAD_ENC_KEY: ${HITL_PAYLOAD_ENC_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
-      INTERNAL_BRIDGE_SECRET: ${INTERNAL_BRIDGE_SECRET:-verigate-dev-internal-bridge-secret-change-in-prod}
+      TOOL_PIN_HMAC_SECRET: ${TOOL_PIN_HMAC_SECRET:?Set TOOL_PIN_HMAC_SECRET in .env or Vault}
+      HITL_HMAC_SECRET: ${HITL_HMAC_SECRET:?Set HITL_HMAC_SECRET in .env or Vault}
+      HITL_PAYLOAD_ENC_KEY: ${HITL_PAYLOAD_ENC_KEY:?Set HITL_PAYLOAD_ENC_KEY in .env or Vault}
+      INTERNAL_BRIDGE_SECRET: ${INTERNAL_BRIDGE_SECRET:?Set INTERNAL_BRIDGE_SECRET in .env or Vault}
       SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
-      SLACK_SIGNING_SECRET: ${SLACK_SIGNING_SECRET:-verigate-dev-slack-signing-secret-change-in-prod}
+      SLACK_SIGNING_SECRET: ${SLACK_SIGNING_SECRET:?Set SLACK_SIGNING_SECRET in .env or Vault}
       TEAMS_WEBHOOK_URL: ${TEAMS_WEBHOOK_URL:-}
       SIEM_WEBHOOK_URL: ${SIEM_WEBHOOK_URL:-}
     depends_on:
       postgres:
         condition: service_healthy
       valkey:
-        condition: service_started
+        condition: service_healthy
       mock-erp:
         condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3100/health/live || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     networks: [verigate_net]
 
   audit-ui:
@@ -82,7 +95,8 @@ services:
     ports:
       - "3000:3000"
     depends_on:
-      - mcp-gateway
+      mcp-gateway:
+        condition: service_healthy
     networks: [verigate_net]
 
   mock-erp:
@@ -120,9 +134,27 @@ services:
   valkey:
     image: valkey/valkey:8-alpine
     restart: unless-stopped
-    command: ["valkey-server", "--save", "60", "1", "--loglevel", "warning"]
+    # noeviction guarantees HITL locks, PKCE codes & circuit breakers are never silently evicted
+    command:
+      [
+        "valkey-server",
+        "--save",
+        "60",
+        "1",
+        "--appendonly",
+        "yes",
+        "--maxmemory-policy",
+        "noeviction",
+        "--loglevel",
+        "warning",
+      ]
     volumes:
       - valkey_data:/data
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
     networks: [verigate_net]
 
   n8n:
@@ -135,6 +167,8 @@ services:
       N8N_PORT: 5678
       MCP_GATEWAY_URL: http://mcp-gateway:3100
       MOCK_ERP_URL: http://mock-erp:4100
+      HITL_HMAC_SECRET: ${HITL_HMAC_SECRET:?Set HITL_HMAC_SECRET in .env or Vault}
+      INTERNAL_BRIDGE_SECRET: ${INTERNAL_BRIDGE_SECRET:?Set INTERNAL_BRIDGE_SECRET in .env or Vault}
     volumes:
       - n8n_data:/home/node/.n8n
       - ../../workflows/n8n:/workflows:ro
@@ -169,6 +203,11 @@ services:
     volumes:
       - ch_data:/var/lib/clickhouse
       - ../../apps/demo-sandbox/migrations/002_clickhouse_schema.sql:/docker-entrypoint-initdb.d/001_ch.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8123/ping || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
     networks: [verigate_net]
 
   qdrant:
@@ -179,6 +218,11 @@ services:
       - "6333:6333"
     volumes:
       - qdrant_data:/qdrant/storage
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:6333/readyz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
     networks: [verigate_net]
 
 volumes:
