@@ -1336,7 +1336,46 @@ describe("Verigate 6-Layer Zero-Trust MCP Gateway Full Production E2E", () => {
       );
       assert.equal(rDraft.status, 200);
 
-      const rCredit = await postProdMcp(
+      // Downscoped mcp:read token for n8n-recon-worker MUST NOT list or propose HITL_WRITE tools
+      const reconReadOnlyTok = await fetchBasicToken("n8n-recon-worker", reconSecret, "mcp:read");
+      assert.equal(reconReadOnlyTok.status, 200);
+      assert.equal(reconReadOnlyTok.json.scope, "mcp:read");
+
+      const rRoList = await postProdMcp(
+        { jsonrpc: "2.0", id: "m2m-r-ro-list", method: "tools/list", params: {} },
+        reconReadOnlyTok.json.access_token,
+      );
+      assert.equal(rRoList.status, 200);
+      const rRoToolNames = (rRoList.json.result.tools as Array<{ name: string }>).map((t) => t.name);
+      assert.ok(rRoToolNames.includes("erp.draft_invoice_reconciliation"));
+      assert.ok(
+        !rRoToolNames.includes("erp.issue_credit_memo"),
+        "Downscoped mcp:read token must not advertise HITL_WRITE tool erp.issue_credit_memo",
+      );
+
+      const rRoDeny = await postProdMcp(
+        {
+          jsonrpc: "2.0",
+          id: "m2m-r-ro-deny",
+          method: "tools/call",
+          params: {
+            name: "erp.issue_credit_memo",
+            arguments: {
+              account_name: "Acme Corp",
+              invoice_id: "INV-9902-RO",
+              amount_usd: 100,
+              new_status: "credited",
+              reason: "scope downgrade enforcement check",
+            },
+          },
+        },
+        reconReadOnlyTok.json.access_token,
+      );
+      assert.equal(rRoDeny.status, 403);
+      assert.equal(rRoDeny.json.error.data.error_code, "FORBIDDEN_RBAC");
+      assert.equal(rRoDeny.json.error.data.required_scope, "mcp:write:hitl");
+
+            const rCredit = await postProdMcp(
         {
           jsonrpc: "2.0",
           id: "m2m-r-hitl",
