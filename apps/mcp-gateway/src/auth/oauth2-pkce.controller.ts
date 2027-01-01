@@ -2,15 +2,53 @@ import {
   BadRequestException,
   Body,
   Controller,
+  ForbiddenException,
   Get,
   HttpCode,
   Post,
   Query,
 } from "@nestjs/common";
 import { createHash, randomBytes } from "node:crypto";
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
+import { constantTimeHexEqual } from "@verigate/shared-types";
 import { GatewayConfigService } from "../config/gateway-config.service";
 import { StateStoreService } from "../storage/state-store.service";
 import { DEMO_PERSONAS, JwksVerifierService } from "./jwks-verifier.service";
+
+const MAX_CIMD_BYTES = 64 * 1024;
+
+export function isBlockedSsrfIp(rawIp: string): boolean {
+  const ip = rawIp.trim().toLowerCase();
+  if (ip.startsWith("::ffff:")) {
+    return isBlockedSsrfIp(ip.slice(7));
+  }
+  const version = isIP(ip);
+  if (version === 4) {
+    const parts = ip.split(".").map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return true;
+    }
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true; // Cloud IMDS link-local
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+    if (a >= 224) return true; // Multicast & reserved
+    return false;
+  }
+  if (version === 6) {
+    if (ip === "::" || ip === "::1") return true;
+    if (ip.startsWith("fc") || ip.startsWith("fd")) return true; // Unique local
+    if (ip.startsWith("fe8") || ip.startsWith("fe9") || ip.startsWith("fea") || ip.startsWith("feb")) {
+      return true; // Link-local
+    }
+    if (ip.startsWith("ff")) return true; // Multicast
+    return false;
+  }
+  return true;
+}
 
 @Controller()
 export class OAuth2PkceController {
@@ -20,21 +58,26 @@ export class OAuth2PkceController {
     private readonly store: StateStoreService,
   ) {}
 
+  /** RFC 9728 — OAuth 2.0 Protected Resource Metadata */
   @Get(".well-known/oauth-protected-resource")
   getProtectedResourceMetadata() {
     return {
       resource: this.cfg.config.mcpResourceUri,
+      resource_name: "Verigate Zero-Trust MCP Gateway",
       authorization_servers: [this.cfg.config.oauthIssuer],
-      scopes_supported: ["mcp:read", "mcp:write:hitl", "audit:read"],
+      scopes_supported: ["mcp:read", "mcp:write:hitl", "audit:read", "audit:export", "admin:policy"],
       bearer_methods_supported: ["header"],
       resource_documentation: "https://satpathysolutions.in/verigate/docs",
       idp_federation: {
         provider: this.cfg.config.idpProvider,
-        obo_rfc8693_supported: true,
+        rfc_standard: "RFC 9728",
+        obo_rfc8693_supported: false,
+        note: "Use connector capability matrix: RFC 8693 where natively supported, otherwise per-user vault or scoped read-only creds.",
       },
     };
   }
 
+  /** RFC 8414 — OAuth 2.0 Authorization Server Metadata */
   @Get(".well-known/oauth-authorization-server")
   getAuthorizationServerMetadata() {
     const base = this.cfg.config.oauthIssuer;
@@ -42,6 +85,7 @@ export class OAuth2PkceController {
       issuer: base,
       authorization_endpoint: `${base}/oauth/authorize`,
       token_endpoint: `${base}/oauth/token`,
+      revocation_endpoint: `${base}/oauth/revoke`,
       jwks_uri: `${base}/.well-known/jwks.json`,
       response_types_supported: ["code"],
       grant_types_supported: [
@@ -49,9 +93,9 @@ export class OAuth2PkceController {
         "urn:ietf:params:oauth:grant-type:token-exchange",
       ],
       code_challenge_methods_supported: ["S256"],
-      token_endpoint_auth_methods_supported: ["none", "client_secret_basic"],
+      token_endpoint_auth_methods_supported: ["none", "private_key_jwt", "client_secret_basic"],
       client_id_metadata_document_supported: true,
-      scopes_supported: ["mcp:read", "mcp:write:hitl", "audit:read"],
+      scopes_supported: ["mcp:read", "mcp:write:hitl", "audit:read", "audit:export", "admin:policy"],
     };
   }
 
@@ -62,6 +106,9 @@ export class OAuth2PkceController {
 
   @Get("oauth/personas")
   listDemoPersonas() {
+    if (process.env.NODE_ENV === "production" && process.env.ALLOW_DEMO_SANDBOX_GRANT !== "true") {
+      throw new ForbiddenException("Demo personas endpoint is disabled in production.");
+    }
     return { personas: DEMO_PERSONAS };
   }
 
@@ -113,14 +160,44 @@ export class OAuth2PkceController {
   }
 
   /**
-   * Resolves MCP Client ID Metadata Documents (Nov 2025 spec default) when client_id is an HTTPS URL.
+   * SSRF-hardened resolver for MCP Client ID Metadata Documents (CIMD).
+   * Rejects non-HTTPS URLs, embedded credentials, non-public/IMDS IPs, redirects, and oversized bodies.
    */
-  private async validateClientIdMetadata(clientId: string): Promise<boolean> {
-    if (!clientId.startsWith("https://")) return true;
+  async validateClientIdMetadata(clientId: string): Promise<boolean> {
+    if (!clientId.startsWith("https://")) return !clientId.startsWith("http://");
+    let parsed: URL;
     try {
-      const res = await fetch(clientId, { signal: AbortSignal.timeout(2000) });
+      parsed = new URL(clientId);
+    } catch {
+      return false;
+    }
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+      return false;
+    }
+    const hostname = parsed.hostname.toLowerCase();
+    if (hostname === "localhost" || hostname.endsWith(".local") || hostname.endsWith(".internal")) {
+      return false;
+    }
+    if (isIP(hostname) && isBlockedSsrfIp(hostname)) {
+      return false;
+    }
+    try {
+      const addresses = await lookup(hostname, { all: true });
+      if (!addresses.length || addresses.some((a) => isBlockedSsrfIp(a.address))) {
+        return false;
+      }
+      const res = await fetch(parsed.toString(), {
+        method: "GET",
+        redirect: "error",
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(2000),
+      });
       if (!res.ok) return false;
-      const meta = (await res.json()) as { client_id?: string };
+      const contentLen = Number(res.headers.get("content-length") || 0);
+      if (contentLen > MAX_CIMD_BYTES) return false;
+      const text = await res.text();
+      if (Buffer.byteLength(text, "utf8") > MAX_CIMD_BYTES) return false;
+      const meta = JSON.parse(text) as { client_id?: string };
       return meta.client_id === clientId;
     } catch {
       return false;
@@ -144,7 +221,7 @@ export class OAuth2PkceController {
     const validClient = await this.validateClientIdMetadata(clientId);
     if (!validClient) {
       throw new BadRequestException(
-        `Client ID Metadata Document validation failed for '${clientId}'.`,
+        `Client ID Metadata Document validation failed or blocked by SSRF policy for '${clientId}'.`,
       );
     }
     const persona = DEMO_PERSONAS.find((p) => p.id === personaId) || DEMO_PERSONAS[0];
@@ -186,11 +263,15 @@ export class OAuth2PkceController {
       }
       const stored = JSON.parse(raw) as {
         clientId: string;
+        redirectUri: string;
         codeChallenge: string;
         persona: (typeof DEMO_PERSONAS)[number];
       };
+      if (body.redirect_uri && body.redirect_uri !== stored.redirectUri) {
+        throw new BadRequestException("redirect_uri does not match authorization request.");
+      }
       const computed = createHash("sha256").update(codeVerifier).digest("base64url");
-      if (computed !== stored.codeChallenge) {
+      if (!constantTimeHexEqual(computed, stored.codeChallenge)) {
         throw new BadRequestException("PKCE S256 code_verifier mismatch.");
       }
       const issued = this.jwks.issueAccessToken({
@@ -212,6 +293,11 @@ export class OAuth2PkceController {
     }
 
     if (grantType === "demo_pkce_sandbox") {
+      if (process.env.NODE_ENV === "production" && process.env.ALLOW_DEMO_SANDBOX_GRANT !== "true") {
+        throw new ForbiddenException(
+          "demo_pkce_sandbox grant is disabled in production. Use OAuth 2.1 authorization_code + PKCE S256.",
+        );
+      }
       const persona = DEMO_PERSONAS.find((p) => p.id === body.persona) || DEMO_PERSONAS[0];
       const issued = this.jwks.issueAccessToken({
         sub: persona.email,
@@ -234,7 +320,7 @@ export class OAuth2PkceController {
     }
 
     throw new BadRequestException(
-      "Supported grant_types: authorization_code (PKCE S256), demo_pkce_sandbox.",
+      "Supported grant_types: authorization_code (PKCE S256).",
     );
   }
 }
