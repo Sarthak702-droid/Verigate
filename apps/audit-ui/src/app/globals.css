@@ -1,0 +1,231 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: light;
+  --vg-canvas: #f8fafc;
+  --vg-surface: #ffffff;
+  --vg-elevated: #f1f5f9;
+  --vg-subtle: #f1f5f9;
+  --vg-line: #e2e8f0;
+  --vg-line-strong: #cbd5e1;
+  --vg-ink: #0f172a;
+  --vg-ink-muted: #475569;
+  --vg-ink-subtle: #64748b;
+  --vg-nav-active-bg: #eff6ff;
+  --vg-nav-active-text: #1d4ed8;
+  --vg-row-hover: #f8fafc;
+  --vg-row-selected: #eff6ff;
+  --vg-code-bg: #f1f5f9;
+}
+
+html.dark {
+  color-scheme: dark;
+  --vg-canvas: #09090b;
+  --vg-surface: #111114;
+  --vg-elevated: #18181b;
+  --vg-subtle: #18181b;
+  --vg-line: #27272a;
+  --vg-line-strong: #3f3f46;
+  --vg-ink: #f4f4f5;
+  --vg-ink-muted: #a1a1aa;
+  --vg-ink-subtle: #71717a;
+  --vg-nav-active-bg: rgba(37, 99, 235, 0.14);
+  --vg-nav-active-text: #93c5fd;
+  --vg-row-hover: #16161a;
+  --vg-row-selected: rgba(37, 99, 235, 0.1);
+  --vg-code-bg: #0c0c0f;
+}
+
+@layer base {
+  html {
+    background-color: var(--vg-canvas);
+    color: var(--vg-ink);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    background-color: var(--vg-canvas);
+    color: var(--vg-ink);
+  }
+
+  ::selection {
+    background-color: #2563eb;
+    color: #ffffff;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 1.5px solid #2563eb;
+    outline-offset: 2px;
+  }
+}
+
+@layer components {
+  .vg-card {
+    @apply rounded-lg border border-line bg-surface;
+  }
+
+  .btn-primary {
+    @apply inline-flex h-8 items-center justify-center gap-1.5 rounded-md bg-slate-900 px-3 text-[13px] font-medium text-white transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40 dark:bg-blue-600 dark:hover:bg-blue-500;
+  }
+
+  .btn-secondary {
+    @apply inline-flex h-8 items-center justify-center gap-1.5 rounded-md border border-line bg-surface px-3 text-[13px] font-medium text-ink transition-colors hover:border-line-strong hover:bg-elevated disabled:cursor-not-allowed disabled:opacity-40;
+  }
+
+  .btn-ghost {
+    @apply inline-flex h-8 items-center justify-center gap-1.5 rounded-md px-2 text-[13px] font-medium text-ink-muted transition-colors hover:bg-elevated hover:text-ink disabled:cursor-not-allowed disabled:opacity-40;
+  }
+
+  .input-clean {
+    @apply h-8 w-full rounded-md border border-line bg-surface px-3 text-[13px] text-ink placeholder:text-ink-subtle transition-colors focus:border-blue-500 focus:outline-none;
+  }
+
+  .badge-emerald {
+    @apply inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-400;
+  }
+
+  .badge-amber {
+    @apply inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-400;
+  }
+
+  .badge-rose {
+    @apply inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-medium text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-400;
+  }
+
+  .badge-slate {
+    @apply inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700 dark:border-zinc-700 dark:bg-zinc-800/80 dark:text-zinc-300;
+  }
+
+  .badge-cobalt {
+    @apply inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] font-medium text-blue-700 dark:border-blue-500/30 dark:bg-blue-500/10 dark:text-blue-400;
+  }
+}
+
+/* Live row flash animations for newly inserted audit telemetry */
+@keyframes flash-emerald {
+  0% {
+    background-color: rgba(16, 185, 129, 0.22);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+@keyframes flash-rose {
+  0% {
+    background-color: rgba(244, 63, 94, 0.22);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+@keyframes flash-amber {
+  0% {
+    background-color: rgba(245, 158, 11, 0.22);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+.row-flash-allow {
+  animation: flash-emerald 1.1s ease-out forwards;
+}
+
+.row-flash-deny {
+  animation: flash-rose 1.1s ease-out forwards;
+}
+
+.row-flash-pending {
+  animation: flash-amber 1.1s ease-out forwards;
+}
+
+/* cmdk styling */
+[cmdk-root] {
+  width: 100%;
+}
+
+[cmdk-input] {
+  width: 100%;
+  background: transparent;
+  outline: none;
+}
+
+[cmdk-group-heading] {
+  padding: 6px 10px 4px;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--vg-ink-subtle);
+}
+
+[cmdk-item] {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  font-size: 13px;
+  color: var(--vg-ink-muted);
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 100ms ease, color 100ms ease;
+}
+
+[cmdk-item][data-selected="true"] {
+  background-color: var(--vg-nav-active-bg);
+  color: var(--vg-nav-active-text);
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(113, 113, 122, 0.35);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(113, 113, 122, 0.55);
+}
+
+@media print {
+  @page {
+    margin: 14mm;
+  }
+
+  html,
+  html.dark,
+  body {
+    --vg-canvas: #ffffff !important;
+    --vg-surface: #ffffff !important;
+    --vg-line: #e2e8f0 !important;
+    --vg-ink: #0f172a !important;
+    --vg-ink-muted: #475569 !important;
+    --vg-ink-subtle: #64748b !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+  }
+
+  .print-avoid-break {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+}

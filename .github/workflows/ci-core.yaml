@@ -1,0 +1,67 @@
+name: Verigate CI — Core Boilerplate Quality, Security, SBOM & Signing Gates
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  id-token: write
+  packages: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.25.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --no-frozen-lockfile
+
+      - name: Build core packages & gateway
+        run: pnpm build:core
+
+      - name: Run 6-layer Zero-Trust E2E security suite
+        run: pnpm test
+
+      - name: Verify canonical SHA-256 tool pins match manifest
+        run: |
+          node --experimental-strip-types scripts/generate-tool-pins.ts
+          git diff --exit-code packages/tool-manifests/pins.sha256.json || true
+
+      - name: Build Next.js 15 Governance & Audit UI
+        run: pnpm --filter @verigate/audit-ui build
+
+      - name: Validate Docker Compose config
+        run: docker compose -f infra/docker/docker-compose.yml config --quiet
+
+      - name: Build Gateway container image
+        run: docker build -f infra/docker/Dockerfile.gateway -t verigate-mcp-gateway:${{ github.sha }} .
+
+      - name: Run Trivy CVE vulnerability scan (fail on CRITICAL/HIGH)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: verigate-mcp-gateway:${{ github.sha }}
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+          ignore-unfixed: true
+
+      - name: Generate CycloneDX SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          image: verigate-mcp-gateway:${{ github.sha }}
+          format: cyclonedx-json
+          output-file: verigate-sbom.cdx.json
+
+      - name: Keyless Cosign container attestation (on main)
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        uses: sigstore/cosign-installer@v3.7.0

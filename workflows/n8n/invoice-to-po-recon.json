@@ -1,0 +1,39 @@
+{
+  "name": "Verigate — Invoice-to-PO Reconciliation",
+  "nodes": [
+    {
+      "parameters": { "rule": { "interval": [{ "field": "hours", "hoursInterval": 4 }] } },
+      "id": "cron-recon",
+      "name": "Every 4 Hours",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{$env.MCP_GATEWAY_URL}}/mcp",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Bearer {{$env.N8N_SCOPED_JWT}}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\"jsonrpc\":\"2.0\",\"id\":\"inv-recon\",\"method\":\"tools/call\",\"params\":{\"name\":\"erp.get_open_invoices\",\"arguments\":{\"status\":\"OVERDUE\",\"limit\":25}}}"
+      },
+      "id": "fetch-invoices",
+      "name": "Pull Open Invoices (Cap 25)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [520, 300]
+    }
+  ],
+  "connections": {
+    "Every 4 Hours": {
+      "main": [[{ "node": "Pull Open Invoices (Cap 25)", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": { "executionOrder": "v1" }
+}

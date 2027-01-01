@@ -17,6 +17,7 @@ import { StateStoreService } from "../storage/state-store.service";
 import { DEMO_PERSONAS } from "../auth/jwks-verifier.service";
 import { HitlStateMachineService } from "./hitl-state-machine";
 import { SlackCardAdapter } from "./slack-card.adapter";
+import { TeamsCardAdapter } from "./teams-card.adapter";
 
 @Controller("api/v1/hitl")
 export class ApprovalWebhookController {
@@ -25,24 +26,22 @@ export class ApprovalWebhookController {
     private readonly store: StateStoreService,
     private readonly hitl: HitlStateMachineService,
     private readonly slack: SlackCardAdapter,
+    private readonly teams: TeamsCardAdapter,
   ) {}
 
   @Get("requests")
-  listRequests(@Query("status") status?: string) {
-    const rows = this.store.listHitlRequests(status?.toUpperCase());
+  async listRequests(@Query("status") status?: string) {
+    const rows = await this.store.listHitlRequestsFromDb(status?.toUpperCase());
     return {
       total: rows.length,
       requests: rows.map((r) => ({
         ...r,
         slack_block_kit_card: this.slack.buildBlockKitCard(r),
+        teams_adaptive_card: this.teams.buildAdaptiveCard(r),
       })),
     };
   }
 
-  /**
-   * UI Simulator & Authenticated Decision Endpoint for Tab 3 (#ai-approvals).
-   * Enforces Separation of Duties, group authorization, TTL, and HMAC verification.
-   */
   @Post("requests/:requestId/decide")
   @HttpCode(200)
   async decideFromUi(
@@ -82,10 +81,6 @@ export class ApprovalWebhookController {
     return res.status(result.httpStatus).json(result);
   }
 
-  /**
-   * Production Slack Block Kit Interactivity Callback.
-   * Enforces 300s NTP replay window + HMAC-SHA256 v0:{ts}:{raw_body} signature check.
-   */
   @Post("slack/interactive")
   @HttpCode(200)
   async handleSlackInteractive(
@@ -142,6 +137,7 @@ export class ApprovalWebhookController {
   @Post("teams/callback")
   @HttpCode(200)
   async handleTeamsCallback(
+    @Headers("authorization") authHeader: string | undefined,
     @Body()
     body: {
       request_id: string;
@@ -152,6 +148,15 @@ export class ApprovalWebhookController {
     },
     @Res() res: Response,
   ) {
+    if (authHeader && authHeader.startsWith("HMAC ")) {
+      const ok = this.teams.verifyCallbackSignature(JSON.stringify(body), authHeader);
+      if (!ok) {
+        return res.status(401).json({
+          error: "INVALID_SIGNATURE",
+          message: "Microsoft Teams HMAC callback verification failed.",
+        });
+      }
+    }
     const outcome = await this.hitl.resolveRequest({
       requestId: body.request_id,
       decision: body.decision,

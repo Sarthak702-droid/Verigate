@@ -20,7 +20,6 @@ export class OAuth2PkceController {
     private readonly store: StateStoreService,
   ) {}
 
-  /** RFC 9470 — OAuth 2.0 Protected Resource Metadata */
   @Get(".well-known/oauth-protected-resource")
   getProtectedResourceMetadata() {
     return {
@@ -36,7 +35,6 @@ export class OAuth2PkceController {
     };
   }
 
-  /** RFC 8414 — OAuth 2.0 Authorization Server Metadata + PKCE S256 + Client ID Metadata */
   @Get(".well-known/oauth-authorization-server")
   getAuthorizationServerMetadata() {
     const base = this.cfg.config.oauthIssuer;
@@ -67,9 +65,70 @@ export class OAuth2PkceController {
     return { personas: DEMO_PERSONAS };
   }
 
-  /** OAuth 2.1 + PKCE Authorization Code issuance */
+  /**
+   * Builds federated OAuth 2.1 + PKCE S256 authorize URL for Okta / Entra ID / Google Workspace.
+   */
+  @Get("oauth/federated/login")
+  getFederatedLoginUrl(
+    @Query("redirect_uri") redirectUri = "http://localhost:3000/playground",
+    @Query("state") state?: string,
+  ) {
+    const idpAuthUrl = process.env.IDP_AUTHORIZE_URL || "";
+    const clientId = process.env.IDP_CLIENT_ID || "";
+    const verifier = randomBytes(32).toString("base64url");
+    const challenge = createHash("sha256").update(verifier).digest("base64url");
+    const stateId = state || randomBytes(16).toString("base64url");
+    this.store.setPkceState(
+      stateId,
+      JSON.stringify({ verifier, redirectUri, provider: this.cfg.config.idpProvider }),
+      300,
+    );
+
+    if (!idpAuthUrl || !clientId) {
+      return {
+        configured: false,
+        provider: this.cfg.config.idpProvider,
+        message: "Set IDP_AUTHORIZE_URL and IDP_CLIENT_ID to enable live enterprise SSO redirects.",
+        state: stateId,
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+      };
+    }
+
+    const url = new URL(idpAuthUrl);
+    url.searchParams.set("response_type", "code");
+    url.searchParams.set("client_id", clientId);
+    url.searchParams.set("redirect_uri", redirectUri);
+    url.searchParams.set("scope", "openid profile email groups");
+    url.searchParams.set("state", stateId);
+    url.searchParams.set("code_challenge", challenge);
+    url.searchParams.set("code_challenge_method", "S256");
+
+    return {
+      configured: true,
+      provider: this.cfg.config.idpProvider,
+      authorization_url: url.toString(),
+      state: stateId,
+    };
+  }
+
+  /**
+   * Resolves MCP Client ID Metadata Documents (Nov 2025 spec default) when client_id is an HTTPS URL.
+   */
+  private async validateClientIdMetadata(clientId: string): Promise<boolean> {
+    if (!clientId.startsWith("https://")) return true;
+    try {
+      const res = await fetch(clientId, { signal: AbortSignal.timeout(2000) });
+      if (!res.ok) return false;
+      const meta = (await res.json()) as { client_id?: string };
+      return meta.client_id === clientId;
+    } catch {
+      return false;
+    }
+  }
+
   @Get("oauth/authorize")
-  authorize(
+  async authorize(
     @Query("client_id") clientId = "claude-desktop-v1.2",
     @Query("redirect_uri") redirectUri = "http://localhost:3000/playground",
     @Query("code_challenge") codeChallenge?: string,
@@ -80,6 +139,12 @@ export class OAuth2PkceController {
     if (!codeChallenge || codeChallengeMethod !== "S256") {
       throw new BadRequestException(
         "OAuth 2.1 requires PKCE with code_challenge and code_challenge_method=S256.",
+      );
+    }
+    const validClient = await this.validateClientIdMetadata(clientId);
+    if (!validClient) {
+      throw new BadRequestException(
+        `Client ID Metadata Document validation failed for '${clientId}'.`,
       );
     }
     const persona = DEMO_PERSONAS.find((p) => p.id === personaId) || DEMO_PERSONAS[0];
@@ -104,7 +169,6 @@ export class OAuth2PkceController {
     };
   }
 
-  /** OAuth 2.1 Token Endpoint (PKCE S256 verification + scoped RS256 JWT issuance) */
   @Post("oauth/token")
   @HttpCode(200)
   token(@Body() body: Record<string, string>) {
@@ -147,7 +211,6 @@ export class OAuth2PkceController {
       };
     }
 
-    // Convenience demo-token grant for interactive Playground / automated E2E verification
     if (grantType === "demo_pkce_sandbox") {
       const persona = DEMO_PERSONAS.find((p) => p.id === body.persona) || DEMO_PERSONAS[0];
       const issued = this.jwks.issueAccessToken({

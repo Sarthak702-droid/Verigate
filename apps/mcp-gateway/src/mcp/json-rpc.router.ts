@@ -11,12 +11,14 @@ import type { AuthenticatedPrincipal } from "../auth/jwks-verifier.service";
 import { OboDelegationService } from "../auth/obo-delegation.service";
 import { RbacPolicyService } from "../auth/rbac-policy.service";
 import { ToolPinVerifierService } from "../policy/tool-pin-verifier.service";
+import { InputValidatorService } from "../policy/input-validator.service";
 import { PaginationClamperService } from "../policy/pagination-clamper.service";
 import { PiiRedactorService } from "../scrubber/regex-redactor.service";
 import { PromptInjectionWrapperService } from "../scrubber/prompt-injection-wrapper";
 import { HitlStateMachineService } from "../hitl/hitl-state-machine";
 import { DemoCrmErpConnector } from "../connectors/demo-crm-erp.connector";
 import { TwelveFieldLoggerService } from "../audit/twelve-field-logger.service";
+import { SpecVersionAdapter } from "./spec-version.adapter";
 
 export interface JsonRpcRequest {
   jsonrpc?: string;
@@ -30,14 +32,6 @@ export interface JsonRpcHttpResult {
   body: Record<string, unknown>;
 }
 
-/**
- * 6-Layer Zero-Trust MCP Execution Router
- * Pipeline 1: Edge Rate-Limit & OAuth 2.1 Delegation
- * Pipeline 2: Cryptographic Tool-Pinning & Default-Deny RBAC
- * Pipeline 3: Hard Pagination Clamping, Prompt-Injection Wrapping & Zero-Egress PII Scrubbing
- * Pipeline 4: HITL Write Approval Gate (HMAC-signed Slack/Teams cards)
- * Pipeline 5: Immutable 12-Field Audit Logging
- */
 @Injectable()
 export class JsonRpcRouterService {
   constructor(
@@ -47,12 +41,14 @@ export class JsonRpcRouterService {
     private readonly obo: OboDelegationService,
     private readonly rbac: RbacPolicyService,
     private readonly toolPins: ToolPinVerifierService,
+    private readonly inputValidator: InputValidatorService,
     private readonly paginator: PaginationClamperService,
     private readonly redactor: PiiRedactorService,
     private readonly injectionWrapper: PromptInjectionWrapperService,
     private readonly hitl: HitlStateMachineService,
     private readonly connector: DemoCrmErpConnector,
     private readonly audit: TwelveFieldLoggerService,
+    private readonly specAdapter: SpecVersionAdapter,
   ) {}
 
   private rpcError(
@@ -84,8 +80,8 @@ export class JsonRpcRouterService {
     const startMs = Date.now();
     const method = rpc.method || "";
 
-    // Pipeline 1: Rate Limit & Daily Token Spend Guardrail
-    const rl = this.rateLimiter.checkAndConsume(principal.email, 400);
+    // Pipeline 1: Atomic Valkey Lua Rate Limit & Daily Token Spend Guardrail
+    const rl = await this.rateLimiter.checkAndConsumeAsync(principal.email, 400);
     if (!rl.allowed) {
       await this.audit.log({
         agent_client_id: principal.client_id,
@@ -105,13 +101,18 @@ export class JsonRpcRouterService {
     }
 
     if (method === "initialize") {
+      const requestedRev =
+        typeof rpc.params?.protocolVersion === "string"
+          ? rpc.params.protocolVersion
+          : undefined;
+      const protocolVersion = this.specAdapter.negotiate(requestedRev);
       return {
         httpStatus: 200,
         body: {
           jsonrpc: "2.0",
           id: rpc.id ?? null,
           result: {
-            protocolVersion: "2025-11-25",
+            protocolVersion,
             serverInfo: {
               name: "verigate-zero-trust-mcp-gateway",
               version: "1.0.0",
@@ -119,7 +120,7 @@ export class JsonRpcRouterService {
               residency_region: this.cfg.config.residencyRegion,
             },
             capabilities: {
-              tools: { listChanged: false }, // Static SHA-256 pinned — dynamic mutations blocked!
+              tools: { listChanged: false },
               logging: {},
             },
           },
@@ -169,13 +170,13 @@ export class JsonRpcRouterService {
     const params = rpc.params || {};
     const toolName = String(params.name || "");
     const rawArgs =
-      params.arguments && typeof params.arguments === "object"
+      params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
         ? (params.arguments as Record<string, unknown>)
         : {};
     const paramHash = sha256Hex(canonicalizeJson(rawArgs));
     const tool = this.toolPins.getTool(toolName);
 
-    // Pipeline 2a: Cryptographic Tool-Pinning Check (blocks tool poisoning & unknown tools)
+    // Pipeline 2a: Cryptographic Tool-Pinning Check
     const pinCheck = this.toolPins.verifyToolPin(toolName);
     if (!tool || !pinCheck.valid) {
       await this.audit.log({
@@ -210,8 +211,7 @@ export class JsonRpcRouterService {
     const delegation = this.obo.buildDelegationChain(principal, tool.downstream_system, requestId);
 
     // Pipeline 2b: Default-Deny RBAC Check
-    const amountArg =
-      typeof rawArgs.amount_usd === "number" ? rawArgs.amount_usd : undefined;
+    const amountArg = typeof rawArgs.amount_usd === "number" ? rawArgs.amount_usd : undefined;
     const rbacDecision = this.rbac.evaluate(principal.groups, toolName, amountArg);
     if (!rbacDecision.allowed) {
       await this.audit.log({
@@ -232,6 +232,27 @@ export class JsonRpcRouterService {
         principal: principal.email,
         idp_groups: principal.groups,
       });
+    }
+
+    // Pipeline 2c: Strict Runtime JSON-Schema Input Validation (Ajv + ajv-formats)
+    const validation = this.inputValidator.validate(toolName, rawArgs);
+    if (!validation.valid) {
+      const reason = `Schema validation failed: ${validation.errors.join("; ")}`;
+      await this.audit.log({
+        agent_client_id: principal.client_id,
+        human_principal: principal.email,
+        delegation_chain: delegation,
+        tool_name: toolName,
+        sanitized_param_hash: paramHash,
+        resource_id: null,
+        normalized_action: "DENY",
+        policy_id_version: rbacDecision.policyVersion,
+        allow_deny: "DENY",
+        decision_reason: reason,
+        execution_outcome: "ERROR",
+        latency_ms: Date.now() - startMs,
+      });
+      return this.rpcError(rpc.id, "INVALID_PARAMS", reason, { errors: validation.errors });
     }
 
     // Circuit Breaker Check
@@ -375,7 +396,6 @@ export class JsonRpcRouterService {
 
       this.breaker.recordSuccess(this.cfg.config.defaultTenantId, tool.downstream_system);
 
-      // 3a. Hard Pagination Cap (25–50 max) + Deterministic Cursor
       const requestedLimit =
         typeof rawArgs.limit === "number" ? rawArgs.limit : undefined;
       const cursor = typeof rawArgs.cursor === "string" ? rawArgs.cursor : null;
@@ -386,7 +406,6 @@ export class JsonRpcRouterService {
         cursor,
       );
 
-      // 3b. Zero-Egress In-VPC PII Scrubbing
       const piiFields = new Set([
         ...tool.pii_fields,
         "ssn_tax_id",
@@ -395,19 +414,13 @@ export class JsonRpcRouterService {
         "bank_iban",
       ]);
       const scrubbed = await this.redactor.redactObject(paged.items, piiFields);
-
-      // 3c. Indirect Prompt Injection Containment (<data>...</data>)
       const untrustedFields = new Set(tool.untrusted_text_fields);
-      const wrapped = this.injectionWrapper.wrapObjectFields(
-        scrubbed.sanitized,
-        untrustedFields,
-      );
+      const wrapped = this.injectionWrapper.wrapObjectFields(scrubbed.sanitized, untrustedFields);
 
       const responsePayload = {
         [collectionKey]: wrapped.wrapped,
         pagination: paged.pagination,
       };
-
       const latencyMs = Date.now() - startMs;
       const resourceId =
         paged.items.length === 1
@@ -425,9 +438,7 @@ export class JsonRpcRouterService {
         policy_id_version: rbacDecision.policyVersion,
         allow_deny: "ALLOW",
         decision_reason: `Scoped read executed (${paged.pagination.summary}).${
-          scrubbed.redactedCount > 0
-            ? ` Scrubbed ${scrubbed.redactedCount} PII tokens.`
-            : ""
+          scrubbed.redactedCount > 0 ? ` Scrubbed ${scrubbed.redactedCount} PII tokens.` : ""
         }${
           wrapped.injectionWarnings > 0
             ? ` Contained ${wrapped.injectionWarnings} prompt-injection attempt(s) inside <data> tags.`
@@ -445,12 +456,7 @@ export class JsonRpcRouterService {
           jsonrpc: "2.0",
           id: rpc.id ?? null,
           result: {
-            content: [
-              {
-                type: "text",
-                text: JSON.stringify(responsePayload),
-              },
-            ],
+            content: [{ type: "text", text: JSON.stringify(responsePayload) }],
             _metadata: {
               execution_outcome: "SUCCESS",
               latency_ms: latencyMs,
@@ -460,6 +466,7 @@ export class JsonRpcRouterService {
               delegation_mode: delegation.token_mode,
               pagination_summary: paged.pagination.summary,
               schema_sha256_verified: true,
+              input_schema_validated: true,
             },
           },
         },

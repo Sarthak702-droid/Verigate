@@ -132,13 +132,27 @@ export class TwelveFieldLoggerService implements OnModuleInit, OnModuleDestroy {
         pii_redacted_count: event.pii_redacted_count,
       };
       const sql = `INSERT INTO ${this.cfg.config.clickhouseDatabase}.audit_logs_12field_ch FORMAT JSONEachRow\n${JSON.stringify(row)}`;
-      await fetch(this.cfg.config.clickhouseUrl, {
+      const headers: Record<string, string> = {
+        "Content-Type": "text/plain; charset=utf-8",
+      };
+      if (this.cfg.config.clickhouseUser) {
+        headers["X-ClickHouse-User"] = this.cfg.config.clickhouseUser;
+      }
+      if (this.cfg.config.clickhousePassword) {
+        headers["X-ClickHouse-Key"] = this.cfg.config.clickhousePassword;
+      }
+      const res = await fetch(this.cfg.config.clickhouseUrl, {
         method: "POST",
+        headers,
         body: sql,
         signal: AbortSignal.timeout(2000),
       });
-    } catch {
-      // Non-blocking telemetry sink
+      if (!res.ok) {
+        const body = await res.text().catch(() => "");
+        this.logger.warn(`ClickHouse insert failed (${res.status}): ${body.slice(0, 200)}`);
+      }
+    } catch (err) {
+      this.logger.warn(`ClickHouse push error: ${err instanceof Error ? err.message : err}`);
     }
   }
 

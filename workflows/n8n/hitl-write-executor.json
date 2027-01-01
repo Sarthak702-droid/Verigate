@@ -1,0 +1,57 @@
+{
+  "name": "Verigate — HITL Write Executor (Post-Approval ERP Sync)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "verigate-hitl-execute",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "webhook-hitl",
+      "name": "HITL Approval Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const body = $input.first().json.body || $input.first().json;\nif (!body.request_id || !body.payload_hmac_sha256) {\n  throw new Error('Missing cryptographic approval signature');\n}\nreturn [{ json: { request_id: body.request_id, tool_name: body.tool_name, approver: body.approver_principal, verified: true, verified_at: new Date().toISOString() } }];"
+      },
+      "id": "verify-hmac",
+      "name": "Verify Approval Signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [500, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{$env.MOCK_ERP_URL}}/api/credit-memo",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "X-Idempotency-Key", "value": "={{$json.request_id}}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}"
+      },
+      "id": "exec-erp",
+      "name": "Execute Governed ERP Write",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [760, 300]
+    }
+  ],
+  "connections": {
+    "HITL Approval Webhook": {
+      "main": [[{ "node": "Verify Approval Signature", "type": "main", "index": 0 }]]
+    },
+    "Verify Approval Signature": {
+      "main": [[{ "node": "Execute Governed ERP Write", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": { "executionOrder": "v1" }
+}

@@ -2,17 +2,13 @@ import { Injectable } from "@nestjs/common";
 
 export type CircuitState = "CLOSED" | "OPEN" | "HALF_OPEN";
 
-interface BreakerRecord {
+export interface BreakerRecord {
   state: CircuitState;
   failureCount: number;
   successCount: number;
   openedAt: number;
 }
 
-/**
- * Finite State Machine circuit breaker (CLOSED -> OPEN -> HALF_OPEN)
- * protecting downstream CRM/ERP systems from cascading outages.
- */
 @Injectable()
 export class CircuitBreakerService {
   private readonly breakers = new Map<string, BreakerRecord>();
@@ -38,17 +34,14 @@ export class CircuitBreakerService {
   }
 
   canExecute(tenantId: string, systemName: string): boolean {
-    const rec = this.getRecord(tenantId, systemName);
-    return rec.state !== "OPEN";
+    return this.getRecord(tenantId, systemName).state !== "OPEN";
   }
 
   recordSuccess(tenantId: string, systemName: string): void {
     const rec = this.getRecord(tenantId, systemName);
     rec.failureCount = 0;
     rec.successCount += 1;
-    if (rec.state === "HALF_OPEN") {
-      rec.state = "CLOSED";
-    }
+    if (rec.state === "HALF_OPEN") rec.state = "CLOSED";
   }
 
   recordFailure(tenantId: string, systemName: string): void {
@@ -66,9 +59,7 @@ export class CircuitBreakerService {
 
   listAll(): Record<string, BreakerRecord> {
     const out: Record<string, BreakerRecord> = {};
-    for (const [k, v] of this.breakers.entries()) {
-      out[k] = { ...v };
-    }
+    for (const [k, v] of this.breakers.entries()) out[k] = { ...v };
     return out;
   }
 }

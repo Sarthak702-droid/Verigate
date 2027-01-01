@@ -64,7 +64,7 @@ export class DemoCrmErpConnector {
   async getAllAccountsSnapshot(): Promise<{
     accounts: MockAccount[];
     invoices: MockInvoice[];
-    sentEmails: typeof this.sentEmailsLog;
+    sentEmails: Array<{ to_email: string; subject: string; body: string; sent_at: string; idempotency_key: string; }>;
   }> {
     const remoteAcc = await this.tryFetchRemote<{ accounts: MockAccount[] }>("/api/accounts");
     const remoteInv = await this.tryFetchRemote<{ invoices: MockInvoice[] }>("/api/invoices");

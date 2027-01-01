@@ -1,0 +1,27 @@
+name: Verigate CD — Client-VPC Zero-Residency Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      client_slug:
+        description: "Client identifier (e.g., acme-corp)"
+        required: true
+      residency_region:
+        description: "Sovereign cloud region (us-east-1 or eu-central-1)"
+        required: true
+        default: "eu-central-1"
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate deployment parameters
+        run: |
+          echo "Preparing signed container bundle for client=${{ inputs.client_slug }} region=${{ inputs.residency_region }}"
+          if [[ "${{ inputs.residency_region }}" == ap-south-* ]]; then
+            echo "ERROR: EU/GDPR client deployments must never route through India region."
+            exit 1
+          fi
+      - name: Validate docker-compose bundle
+        run: docker compose -f infra/docker/docker-compose.yml config --quiet

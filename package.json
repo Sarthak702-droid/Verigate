@@ -8,8 +8,8 @@
     "node": ">=22.0.0"
   },
   "scripts": {
-    "build": "pnpm --filter @verigate/shared-types build && pnpm --filter @verigate/mcp-gateway build && pnpm --filter @verigate/demo-sandbox build && pnpm --filter @verigate/audit-ui build",
-    "build:core": "pnpm --filter @verigate/shared-types build && pnpm --filter @verigate/mcp-gateway build && pnpm --filter @verigate/demo-sandbox build",
+    "build": "pnpm --filter @verigate/shared-types build && pnpm --filter @verigate/demo-sandbox build && pnpm --filter @verigate/mcp-gateway build && pnpm --filter @verigate/audit-ui build",
+    "build:core": "pnpm --filter @verigate/shared-types build && pnpm --filter @verigate/demo-sandbox build && pnpm --filter @verigate/mcp-gateway build",
     "dev:gateway": "pnpm --filter @verigate/mcp-gateway start:dev",
     "dev:ui": "pnpm --filter @verigate/audit-ui dev",
     "dev:mock-erp": "pnpm --filter @verigate/demo-sandbox start",

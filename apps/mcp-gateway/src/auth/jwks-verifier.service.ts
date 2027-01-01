@@ -174,7 +174,7 @@ export class JwksVerifierService {
         this.externalJwksCache.keys.find((k) => !kid || k.kid === kid) ||
         this.externalJwksCache.keys[0];
       if (!match) return null;
-      return createPublicKey({ key: match as unknown as JsonWebKey, format: "jwk" });
+      return createPublicKey({ key: match as import("node:crypto").JsonWebKey, format: "jwk" });
     } catch {
       return null;
     }

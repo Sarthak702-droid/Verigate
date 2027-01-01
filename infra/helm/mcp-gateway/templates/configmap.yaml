@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "verigate.name" . }}-config
+  labels:
+    {{- include "verigate.labels" . | nindent 4 }}
+data:
+  NODE_ENV: "production"
+  PORT: {{ .Values.service.port | quote }}
+  RESIDENCY_REGION: {{ .Values.env.residencyRegion | quote }}
+  STORAGE_MODE: {{ .Values.env.storageMode | quote }}
+  PAGINATION_HARD_CAP: {{ .Values.env.paginationHardCap | quote }}
+  CLICKHOUSE_ENABLED: {{ .Values.env.clickhouseEnabled | quote }}

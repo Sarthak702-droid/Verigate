@@ -1,0 +1,6 @@
+apiVersion: v2
+name: verigate-mcp-gateway
+description: Hardened 6-Layer Zero-Trust MCP Gateway (Tier 3 Enterprise VPC Helm Chart)
+type: application
+version: 1.0.0
+appVersion: "1.0.0"

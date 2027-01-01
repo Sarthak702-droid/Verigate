@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS mcp_analytics.audit_logs_12field_ch (
 ENGINE = MergeTree()
 PARTITION BY toYYYYMM(timestamp)
 ORDER BY (tenant_id, timestamp, tool_name, human_principal)
-TTL timestamp + INTERVAL 365 DAY
+TTL toDateTime(timestamp) + INTERVAL 365 DAY
 SETTINGS index_granularity = 8192;
 
 CREATE TABLE IF NOT EXISTS mcp_analytics.daily_governance_stats (

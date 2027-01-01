@@ -14,6 +14,8 @@ export interface GatewayConfig {
   clickhouseEnabled: boolean;
   clickhouseUrl: string;
   clickhouseDatabase: string;
+  clickhouseUser: string;
+  clickhousePassword: string;
   oauthIssuer: string;
   oauthAudience: string;
   oauthJwtTtlSeconds: number;
@@ -62,6 +64,8 @@ export class GatewayConfigService {
       clickhouseEnabled: process.env.CLICKHOUSE_ENABLED === "true",
       clickhouseUrl: process.env.CLICKHOUSE_URL || "http://localhost:8123",
       clickhouseDatabase: process.env.CLICKHOUSE_DATABASE || "mcp_analytics",
+      clickhouseUser: process.env.CLICKHOUSE_USER || "default",
+      clickhousePassword: process.env.CLICKHOUSE_PASSWORD || "",
       oauthIssuer: process.env.OAUTH_ISSUER || publicBaseUrl,
       oauthAudience: process.env.OAUTH_AUDIENCE || `${publicBaseUrl}/mcp`,
       oauthJwtTtlSeconds: Number(process.env.OAUTH_JWT_TTL_SECONDS || 900),

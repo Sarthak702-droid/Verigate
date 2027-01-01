@@ -89,7 +89,7 @@ const server = createServer(async (req, res) => {
       const body = await readBody(req);
       const invoiceId = String(body.invoice_id || "");
       const amount = Number(body.amount_usd || 0);
-      const newStatus = String(body.new_status || "credited").toUpperCase() as MockInvoice["status"];
+      const newStatus = String(body.new_status || "credited").toUpperCase() ;
       const invoice = invoices.find((i) => i.invoice_id === invoiceId);
       if (!invoice) {
         return sendJson(res, 404, { error: `Invoice ${invoiceId} not found` });
@@ -137,11 +137,11 @@ const server = createServer(async (req, res) => {
     if (url.pathname === "/api/invoices/status" && req.method === "PATCH") {
       const body = await readBody(req);
       const invoiceId = String(body.invoice_id || "");
-      const status = String(body.status || "") as MockInvoice["status"];
+      const status = String(body.status || "") ;
       const invoice = invoices.find((i) => i.invoice_id === invoiceId);
       if (!invoice) return sendJson(res, 404, { error: `Invoice ${invoiceId} not found` });
       const previousStatus = invoice.status;
-      invoice.status = status;
+      invoice.status = status as MockInvoice["status"];
       invoice.updated_at = new Date().toISOString();
       return sendJson(res, 200, {
         ok: true,

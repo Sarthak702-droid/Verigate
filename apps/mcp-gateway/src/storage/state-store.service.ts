@@ -1,5 +1,6 @@
 import { Injectable, OnModuleDestroy, OnModuleInit, Logger } from "@nestjs/common";
 import { Pool } from "pg";
+import Redis from "ioredis";
 import type { AuditEvent12Field, HitlApprovalRequest } from "@verigate/shared-types";
 import { GatewayConfigService } from "../config/gateway-config.service";
 
@@ -8,15 +9,39 @@ interface LockEntry {
   expiresAt: number;
 }
 
+/**
+ * Atomic Valkey 8 / Redis Lua sliding-window rate limiter script.
+ * Returns 1 if allowed, 0 if limit exceeded.
+ */
+const SLIDING_WINDOW_LUA = `
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+local member = ARGV[4]
+
+redis.call('ZREMRANGEBYSCORE', key, '-inf', now - window)
+local count = redis.call('ZCARD', key)
+if count >= limit then
+  return 0
+end
+redis.call('ZADD', key, now, member)
+redis.call('PEXPIRE', key, window + 1000)
+return 1
+`;
+
 @Injectable()
 export class StateStoreService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(StateStoreService.name);
   private pool: Pool | null = null;
   private pgReady = false;
+  private valkey: Redis | null = null;
+  private valkeyReady = false;
 
-  // In-memory stores (used in standalone demo mode & as low-latency read mirror)
+  // Low-latency in-memory mirror (also used standalone when VALKEY_URL / Postgres unset)
   readonly auditLogs: AuditEvent12Field[] = [];
   readonly hitlRequests = new Map<string, HitlApprovalRequest>();
+  readonly siemCursors = new Map<string, { eventId: string | null; timestamp: string }>();
   private readonly pkceStore = new Map<string, { value: string; expiresAt: number }>();
   private readonly authCodes = new Map<string, { value: string; expiresAt: number }>();
   private readonly locks = new Map<string, LockEntry>();
@@ -34,30 +59,52 @@ export class StateStoreService implements OnModuleInit, OnModuleDestroy {
         this.logger.log("Connected to PostgreSQL 16+ transactional & append-only audit store.");
       } catch (err) {
         this.logger.warn(
-          `PostgreSQL connection failed (${err instanceof Error ? err.message : err}); falling back to in-memory store.`,
+          `PostgreSQL unavailable (${err instanceof Error ? err.message : err}); falling back to memory store.`,
         );
         this.pgReady = false;
       }
-    } else {
-      this.logger.log("Running in standalone MEMORY storage mode (zero external dependencies).");
+    }
+
+    if (this.cfg.config.valkeyUrl) {
+      try {
+        this.valkey = new Redis(this.cfg.config.valkeyUrl, {
+          maxRetriesPerRequest: 1,
+          lazyConnect: true,
+          connectTimeout: 2000,
+        });
+        this.valkey.on("error", () => {
+          this.valkeyReady = false;
+        });
+        await this.valkey.connect();
+        await this.valkey.ping();
+        this.valkeyReady = true;
+        this.logger.log("Connected to Valkey 8 (rate-limit Lua, distributed locks, PKCE state).");
+      } catch (err) {
+        this.logger.warn(
+          `Valkey unavailable (${err instanceof Error ? err.message : err}); falling back to memory primitives.`,
+        );
+        this.valkeyReady = false;
+      }
     }
   }
 
   async onModuleDestroy(): Promise<void> {
-    if (this.pool) {
-      await this.pool.end().catch(() => {});
-    }
+    if (this.pool) await this.pool.end().catch(() => {});
+    if (this.valkey) this.valkey.disconnect();
   }
 
   isPostgresReady(): boolean {
     return this.pgReady;
   }
 
+  isValkeyReady(): boolean {
+    return this.valkeyReady;
+  }
+
   async appendAuditEvent(event: AuditEvent12Field): Promise<void> {
     this.auditLogs.unshift(event);
-    if (this.auditLogs.length > 10000) {
-      this.auditLogs.length = 10000;
-    }
+    if (this.auditLogs.length > 10000) this.auditLogs.length = 10000;
+
     if (this.pgReady && this.pool) {
       await this.pool.query(
         `INSERT INTO audit_logs_12field (
@@ -87,6 +134,52 @@ export class StateStoreService implements OnModuleInit, OnModuleDestroy {
         ],
       );
     }
+  }
+
+  async queryAuditLogsFromDb(filters: {
+    human_principal?: string;
+    tool_name?: string;
+    decision?: string;
+    limit: number;
+    offset: number;
+  }): Promise<{ events: AuditEvent12Field[]; total: number } | null> {
+    if (!this.pgReady || !this.pool) return null;
+    const conds: string[] = ["tenant_id = $1"];
+    const params: unknown[] = [this.cfg.config.defaultTenantId];
+    if (filters.human_principal) {
+      params.push(`%${filters.human_principal}%`);
+      conds.push(`human_principal ILIKE $${params.length}`);
+    }
+    if (filters.tool_name) {
+      params.push(`%${filters.tool_name}%`);
+      conds.push(`tool_name ILIKE $${params.length}`);
+    }
+    if (filters.decision) {
+      params.push(filters.decision);
+      conds.push(`allow_deny = $${params.length}`);
+    }
+    const where = conds.join(" AND ");
+    const countRes = await this.pool.query(
+      `SELECT COUNT(*)::int AS total FROM audit_logs_12field WHERE ${where}`,
+      params,
+    );
+    params.push(filters.limit, filters.offset);
+    const dataRes = await this.pool.query(
+      `SELECT * FROM audit_logs_12field WHERE ${where}
+       ORDER BY timestamp DESC LIMIT $${params.length - 1} OFFSET $${params.length}`,
+      params,
+    );
+    return {
+      events: dataRes.rows.map((r) => ({
+        ...r,
+        timestamp: new Date(r.timestamp).toISOString(),
+        delegation_chain:
+          typeof r.delegation_chain === "string"
+            ? JSON.parse(r.delegation_chain)
+            : r.delegation_chain,
+      })) as AuditEvent12Field[],
+      total: Number(countRes.rows[0]?.total || 0),
+    };
   }
 
   async saveHitlRequest(req: HitlApprovalRequest): Promise<void> {
@@ -146,7 +239,70 @@ export class StateStoreService implements OnModuleInit, OnModuleDestroy {
     return status ? all.filter((r) => r.status === status) : all;
   }
 
-  /** Sliding-window rate limiter (mirrors Valkey ZSET rl:user:{tenant}:{principal}:{window}) */
+  async listHitlRequestsFromDb(status?: string): Promise<HitlApprovalRequest[]> {
+    if (!this.pgReady || !this.pool) return this.listHitlRequests(status);
+    const params: unknown[] = [this.cfg.config.defaultTenantId];
+    let sql = `SELECT * FROM hitl_approval_requests WHERE tenant_id = $1`;
+    if (status) {
+      params.push(status);
+      sql += ` AND status = $2`;
+    }
+    sql += ` ORDER BY created_at DESC LIMIT 100`;
+    const res = await this.pool.query(sql, params);
+    return res.rows.map((r) => ({
+      ...r,
+      args_encrypted_payload: Buffer.isBuffer(r.args_encrypted_payload)
+        ? r.args_encrypted_payload.toString("base64")
+        : String(r.args_encrypted_payload),
+      required_approver_group: r.required_approver_group || "finance-managers",
+      created_at: new Date(r.created_at).toISOString(),
+      expires_at: new Date(r.expires_at).toISOString(),
+      decided_at: r.decided_at ? new Date(r.decided_at).toISOString() : null,
+      executed_at: r.executed_at ? new Date(r.executed_at).toISOString() : null,
+    })) as HitlApprovalRequest[];
+  }
+
+  async upsertSiemCursor(targetSystem: string, eventId: string | null, timestamp: string): Promise<void> {
+    this.siemCursors.set(targetSystem, { eventId, timestamp });
+    if (this.pgReady && this.pool) {
+      await this.pool.query(
+        `INSERT INTO siem_export_cursors (tenant_id, target_system, last_exported_event_id, last_exported_timestamp, updated_at)
+         VALUES ($1, $2, $3, $4, NOW())
+         ON CONFLICT (tenant_id, target_system) DO UPDATE SET
+           last_exported_event_id = EXCLUDED.last_exported_event_id,
+           last_exported_timestamp = EXCLUDED.last_exported_timestamp,
+           updated_at = NOW()`,
+        [this.cfg.config.defaultTenantId, targetSystem, eventId, timestamp],
+      );
+    }
+  }
+
+  /** Atomic Valkey Lua sliding-window rate limiter (with seamless in-memory fallback) */
+  async checkSlidingWindowRateLimitAsync(
+    key: string,
+    maxRequests: number,
+    windowMs = 60_000,
+  ): Promise<boolean> {
+    if (this.valkeyReady && this.valkey) {
+      try {
+        const now = Date.now();
+        const res = await this.valkey.eval(
+          SLIDING_WINDOW_LUA,
+          1,
+          key,
+          String(now),
+          String(windowMs),
+          String(maxRequests),
+          `${now}-${Math.random().toString(36).slice(2, 8)}`,
+        );
+        return Number(res) === 1;
+      } catch {
+        this.valkeyReady = false;
+      }
+    }
+    return this.checkSlidingWindowRateLimit(key, maxRequests, windowMs);
+  }
+
   checkSlidingWindowRateLimit(key: string, maxRequests: number, windowMs = 60_000): boolean {
     const now = Date.now();
     const cutoff = now - windowMs;
@@ -160,7 +316,6 @@ export class StateStoreService implements OnModuleInit, OnModuleDestroy {
     return true;
   }
 
-  /** Cumulative daily token spend guardrail */
   consumeTokenBudget(principal: string, estimatedTokens: number, dailyMax: number): boolean {
     const dayKey = new Date().toISOString().slice(0, 10);
     const current = this.tokenBudgets.get(principal);
@@ -169,33 +324,65 @@ export class StateStoreService implements OnModuleInit, OnModuleDestroy {
       this.tokenBudgets.set(principal, { tokens: estimatedTokens, dayKey });
       return true;
     }
-    if (current.tokens + estimatedTokens > dailyMax) {
-      return false;
-    }
+    if (current.tokens + estimatedTokens > dailyMax) return false;
     current.tokens += estimatedTokens;
     return true;
   }
 
-  /** Distributed idempotency mutex (mirrors Valkey SET hitl:lock:{id} token NX EX ttl) */
+  async acquireLockAsync(key: string, token: string, ttlSeconds = 60): Promise<boolean> {
+    if (this.valkeyReady && this.valkey) {
+      try {
+        const ok = await this.valkey.set(key, token, "EX", ttlSeconds, "NX");
+        return ok === "OK";
+      } catch {
+        this.valkeyReady = false;
+      }
+    }
+    return this.acquireLock(key, token, ttlSeconds);
+  }
+
   acquireLock(key: string, token: string, ttlSeconds = 60): boolean {
     const now = Date.now();
     const existing = this.locks.get(key);
-    if (existing && existing.expiresAt > now) {
-      return false;
-    }
+    if (existing && existing.expiresAt > now) return false;
     this.locks.set(key, { token, expiresAt: now + ttlSeconds * 1000 });
     return true;
   }
 
+  async releaseLockAsync(key: string, token: string): Promise<void> {
+    if (this.valkeyReady && this.valkey) {
+      try {
+        const current = await this.valkey.get(key);
+        if (current === token) await this.valkey.del(key);
+        return;
+      } catch {
+        this.valkeyReady = false;
+      }
+    }
+    this.releaseLock(key, token);
+  }
+
   releaseLock(key: string, token: string): void {
     const existing = this.locks.get(key);
-    if (existing && existing.token === token) {
-      this.locks.delete(key);
+    if (existing && existing.token === token) this.locks.delete(key);
+  }
+
+  async setCircuitStateInValkey(key: string, state: Record<string, string | number>): Promise<void> {
+    if (this.valkeyReady && this.valkey) {
+      try {
+        await this.valkey.hset(key, state);
+        await this.valkey.expire(key, 300);
+      } catch {
+        // non-blocking
+      }
     }
   }
 
   setPkceState(stateId: string, value: string, ttlSeconds = 300): void {
     this.pkceStore.set(stateId, { value, expiresAt: Date.now() + ttlSeconds * 1000 });
+    if (this.valkeyReady && this.valkey) {
+      void this.valkey.set(`oauth:pkce:${stateId}`, value, "EX", ttlSeconds).catch(() => {});
+    }
   }
 
   consumePkceState(stateId: string): string | null {

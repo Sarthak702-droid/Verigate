@@ -1,0 +1,36 @@
+# Hardened Multi-Stage Non-Root Dockerfile for Verigate MCP Gateway
+FROM node:22-alpine AS builder
+WORKDIR /app
+RUN corepack enable && corepack prepare pnpm@12.25.1 --activate
+
+COPY package.json pnpm-workspace.yaml tsconfig.base.json ./
+COPY packages/shared-types/package.json packages/shared-types/
+COPY apps/demo-sandbox/package.json apps/demo-sandbox/
+COPY apps/mcp-gateway/package.json apps/mcp-gateway/
+
+RUN pnpm install --no-frozen-lockfile
+
+COPY packages/ packages/
+COPY apps/demo-sandbox/ apps/demo-sandbox/
+COPY apps/mcp-gateway/ apps/mcp-gateway/
+COPY scripts/ scripts/
+
+RUN pnpm build:core
+
+FROM node:22-alpine AS runner
+WORKDIR /app
+ENV NODE_ENV=production
+
+RUN addgroup -S verigate && adduser -S verigate -G verigate
+COPY --from=builder --chown=verigate:verigate /app/node_modules ./node_modules
+COPY --from=builder --chown=verigate:verigate /app/packages ./packages
+COPY --from=builder --chown=verigate:verigate /app/apps/demo-sandbox/dist ./apps/demo-sandbox/dist
+COPY --from=builder --chown=verigate:verigate /app/apps/demo-sandbox/package.json ./apps/demo-sandbox/
+COPY --from=builder --chown=verigate:verigate /app/apps/mcp-gateway/dist ./apps/mcp-gateway/dist
+COPY --from=builder --chown=verigate:verigate /app/apps/mcp-gateway/package.json ./apps/mcp-gateway/
+COPY --from=builder --chown=verigate:verigate /app/apps/mcp-gateway/node_modules ./apps/mcp-gateway/node_modules
+
+USER verigate
+EXPOSE 3100
+ENV MANIFESTS_DIR=/app/packages/tool-manifests
+CMD ["node", "apps/mcp-gateway/dist/src/main.js"]

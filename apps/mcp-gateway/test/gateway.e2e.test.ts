@@ -1,0 +1,376 @@
+import "reflect-metadata";
+import { describe, it, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { createHash, randomBytes } from "node:crypto";
+import { NestFactory } from "@nestjs/core";
+import type { INestApplication } from "@nestjs/common";
+import { AppModule } from "../src/app.module";
+import { CircuitBreakerService } from "../src/edge/circuit-breaker.service";
+import { GatewayConfigService } from "../src/config/gateway-config.service";
+import { QdrantRagConnector } from "../src/connectors/enterprise-connectors";
+import { TeamsCardAdapter } from "../src/hitl/teams-card.adapter";
+import { hmacSha256Hex } from "@verigate/shared-types";
+
+let app: INestApplication;
+let baseUrl: string;
+let lastHitlId = "";
+let lastHitlHmac = "";
+
+async function postMcp(body: Record<string, unknown>, token?: string) {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(`${baseUrl}/mcp`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+  });
+  return { status: res.status, json: (await res.json()) as Record<string, any> };
+}
+
+async function getPkceToken(persona: string): Promise<string> {
+  const verifier = randomBytes(32).toString("base64url");
+  const challenge = createHash("sha256").update(verifier).digest("base64url");
+  const authRes = await fetch(
+    `${baseUrl}/oauth/authorize?client_id=claude-desktop-v1.2&code_challenge=${challenge}&code_challenge_method=S256&persona=${persona}`,
+  );
+  assert.equal(authRes.status, 200);
+  const authData = (await authRes.json()) as { code: string };
+
+  const tokenRes = await fetch(`${baseUrl}/oauth/token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      grant_type: "authorization_code",
+      code: authData.code,
+      code_verifier: verifier,
+      client_id: "claude-desktop-v1.2",
+    }),
+  });
+  assert.equal(tokenRes.status, 200);
+  const tokenData = (await tokenRes.json()) as { access_token: string };
+  return tokenData.access_token;
+}
+
+describe("Verigate 6-Layer Zero-Trust MCP Gateway Full Production E2E", () => {
+  before(async () => {
+    app = await NestFactory.create(AppModule, { logger: false });
+    await app.listen(0, "127.0.0.1");
+    const addr = app.getHttpServer().address();
+    baseUrl = `http://127.0.0.1:${addr.port}`;
+  });
+
+  after(async () => {
+    if (app) await app.close();
+  });
+
+  it("exposes RFC 9470 & RFC 8414 OAuth 2.1 metadata, federated SSO helper & health checks", async () => {
+    const res1 = await fetch(`${baseUrl}/.well-known/oauth-protected-resource`);
+    assert.equal(res1.status, 200);
+    const meta1 = (await res1.json()) as any;
+    assert.ok(meta1.scopes_supported.includes("mcp:read"));
+
+    const res2 = await fetch(`${baseUrl}/.well-known/oauth-authorization-server`);
+    assert.equal(res2.status, 200);
+    const meta2 = (await res2.json()) as any;
+    assert.deepEqual(meta2.code_challenge_methods_supported, ["S256"]);
+    assert.equal(meta2.client_id_metadata_document_supported, true);
+
+    const fed = await fetch(`${baseUrl}/oauth/federated/login`);
+    assert.equal(fed.status, 200);
+    const fedJson = (await fed.json()) as any;
+    assert.equal(fedJson.code_challenge_method, "S256");
+
+    const ready = await fetch(`${baseUrl}/health/ready`);
+    const readyJson = (await ready.json()) as any;
+    assert.equal(readyJson.pinned_tools_count, 8);
+  });
+
+  it("blocks unauthenticated MCP calls with HTTP 401 UNAUTHENTICATED", async () => {
+    const { status, json } = await postMcp({
+      jsonrpc: "2.0",
+      id: "unauth-1",
+      method: "tools/list",
+    });
+    assert.equal(status, 401);
+    assert.equal(json.error.data.error_code, "UNAUTHENTICATED");
+  });
+
+  it("enforces PKCE S256, Ajv input validation, pagination cap, PII redaction & <data> wrapping", async () => {
+    const salesToken = await getPkceToken("sales-ops");
+
+    // Bad schema (unexpected property) must return 400 INVALID_PARAMS
+    const badArgs = await postMcp(
+      {
+        jsonrpc: "2.0",
+        id: "ajv-bad-1",
+        method: "tools/call",
+        params: {
+          name: "erp.issue_credit_memo",
+          arguments: {
+            account_name: "Acme Corp",
+            invoice_id: "BAD-FORMAT",
+            amount_usd: 100,
+            new_status: "credited",
+            sneaky_extra_field: "DROP TABLE",
+          },
+        },
+      },
+      salesToken,
+    );
+    assert.equal(badArgs.status, 400);
+    assert.equal(badArgs.json.error.data.error_code, "INVALID_PARAMS");
+
+    const { status, json } = await postMcp(
+      {
+        jsonrpc: "2.0",
+        id: "req-read-1",
+        method: "tools/call",
+        params: {
+          name: "crm.get_overdue_accounts",
+          arguments: { min_overdue_usd: 0, include_tax_id: true, limit: 100 },
+        },
+      },
+      salesToken,
+    );
+    assert.equal(status, 200);
+    assert.equal(json.result._metadata.schema_sha256_verified, true);
+    assert.equal(json.result._metadata.input_schema_validated, true);
+    assert.ok(json.result._metadata.pii_redacted_count > 0);
+    assert.ok(json.result._metadata.prompt_injection_warnings >= 1);
+
+    const payload = JSON.parse(json.result.content[0].text) as any;
+    assert.equal(payload.pagination.hard_cap, 25);
+    assert.equal(payload.pagination.showing, 25);
+    assert.equal(payload.pagination.clamped, true);
+
+    const serialized = JSON.stringify(payload.accounts);
+    assert.ok(!serialized.includes("123-45-6789"));
+    assert.ok(!serialized.includes("98-7654321"));
+    assert.ok(!serialized.includes("DE89370400440532013000"));
+    assert.ok(serialized.includes("[REDACTED_PII]"));
+    assert.ok(serialized.includes("<data>"));
+    assert.ok(serialized.includes("&lt;/data&gt;"));
+  });
+
+  it("blocks Confused Deputy via Default-Deny RBAC (HTTP 403)", async () => {
+    const juniorToken = await getPkceToken("junior-sales");
+    const res1 = await postMcp(
+      {
+        jsonrpc: "2.0",
+        id: "rbac-1",
+        method: "tools/call",
+        params: { name: "crm.get_overdue_accounts", arguments: {} },
+      },
+      juniorToken,
+    );
+    assert.equal(res1.status, 403);
+    assert.equal(res1.json.error.data.error_code, "FORBIDDEN_RBAC");
+  });
+
+  it("detects runtime tool-schema tampering with HTTP 403 TOOL_PIN_MISMATCH", async () => {
+    const salesToken = await getPkceToken("sales-ops");
+    await fetch(`${baseUrl}/api/v1/governance/simulate-tamper`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tool_name: "crm.get_account_health", tampered: true }),
+    });
+
+    const poisoned = await postMcp(
+      {
+        jsonrpc: "2.0",
+        id: "tamper-1",
+        method: "tools/call",
+        params: { name: "crm.get_account_health", arguments: { account_query: "Acme" } },
+      },
+      salesToken,
+    );
+    assert.equal(poisoned.status, 403);
+    assert.equal(poisoned.json.error.data.error_code, "TOOL_PIN_MISMATCH");
+
+    await fetch(`${baseUrl}/api/v1/governance/simulate-tamper`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tool_name: "crm.get_account_health", tampered: false }),
+    });
+  });
+
+  it("pauses HITL writes, enforces SoD, executes on approval, blocks replay & verifies internal n8n bridge", async () => {
+    const salesToken = await getPkceToken("sales-ops");
+    const writeRes = await postMcp(
+      {
+        jsonrpc: "2.0",
+        id: "hitl-1",
+        method: "tools/call",
+        params: {
+          name: "erp.issue_credit_memo",
+          arguments: {
+            account_name: "Acme Corp",
+            invoice_id: "INV-8821",
+            amount_usd: 4200,
+            new_status: "credited",
+            reason: "SLA credit variance",
+          },
+        },
+      },
+      salesToken,
+    );
+    assert.equal(writeRes.status, 200);
+    assert.equal(writeRes.json.result.status, "PENDING_APPROVAL");
+    lastHitlId = writeRes.json.result.request_id as string;
+
+    const listRes = await fetch(`${baseUrl}/api/v1/hitl/requests`);
+    const listJson = (await listRes.json()) as any;
+    const found = listJson.requests.find((r: any) => r.request_id === lastHitlId);
+    assert.ok(found.teams_adaptive_card.attachments[0].content.type === "AdaptiveCard");
+    lastHitlHmac = found.payload_hmac_sha256;
+
+    // Self-approval blocked (SoD)
+    const selfApprove = await fetch(`${baseUrl}/api/v1/hitl/requests/${lastHitlId}/decide`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ decision: "APPROVED", approver_persona: "sales-ops" }),
+    });
+    assert.equal(selfApprove.status, 403);
+
+    // Finance Controller approves & executes
+    const finApprove = await fetch(`${baseUrl}/api/v1/hitl/requests/${lastHitlId}/decide`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ decision: "APPROVED", approver_persona: "finance-manager" }),
+    });
+    assert.equal(finApprove.status, 200);
+    const finJson = (await finApprove.json()) as any;
+    assert.equal(finJson.request.status, "EXECUTED");
+
+    // Replay blocked with 409
+    const replay = await fetch(`${baseUrl}/api/v1/hitl/requests/${lastHitlId}/decide`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ decision: "APPROVED", approver_persona: "finance-manager" }),
+    });
+    assert.equal(replay.status, 409);
+
+    // Internal n8n bridge blocks missing secret (401) and accepts valid two-man HMAC (200)
+    const badBridge = await fetch(`${baseUrl}/api/v1/internal/n8n/execute`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ request_id: lastHitlId, payload_hmac_sha256: lastHitlHmac }),
+    });
+    assert.equal(badBridge.status, 401);
+
+    const cfg = app.get(GatewayConfigService);
+    const okBridge = await fetch(`${baseUrl}/api/v1/internal/n8n/execute`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-internal-bridge-secret": cfg.config.internalBridgeSecret,
+      },
+      body: JSON.stringify({ request_id: lastHitlId, payload_hmac_sha256: lastHitlHmac }),
+    });
+    assert.equal(okBridge.status, 200);
+  });
+
+  it("rejects stale Slack timestamps (400) AND forged Slack HMAC signatures (401)", async () => {
+    const staleTs = String(Math.floor(Date.now() / 1000) - 600);
+    const stale = await fetch(`${baseUrl}/api/v1/hitl/slack/interactive`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-slack-request-timestamp": staleTs,
+        "x-slack-signature": "v0=deadbeef",
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(stale.status, 400);
+
+    const freshTs = String(Math.floor(Date.now() / 1000));
+    const badSig = await fetch(`${baseUrl}/api/v1/hitl/slack/interactive`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-slack-request-timestamp": freshTs,
+        "x-slack-signature": "v0=forged_invalid_signature",
+      },
+      body: JSON.stringify({ payload: "{}" }),
+    });
+    assert.equal(badSig.status, 401);
+  });
+
+  it("trips circuit breaker OPEN -> returns HTTP 503 CIRCUIT_BREAKER_OPEN", async () => {
+    const breaker = app.get(CircuitBreakerService);
+    const cfg = app.get(GatewayConfigService);
+    breaker.recordFailure(cfg.config.defaultTenantId, "postgres_crm");
+    breaker.recordFailure(cfg.config.defaultTenantId, "postgres_crm");
+    breaker.recordFailure(cfg.config.defaultTenantId, "postgres_crm");
+
+    const salesToken = await getPkceToken("sales-ops");
+    const tripped = await postMcp(
+      {
+        jsonrpc: "2.0",
+        id: "cb-1",
+        method: "tools/call",
+        params: { name: "crm.get_account_health", arguments: { account_query: "Acme" } },
+      },
+      salesToken,
+    );
+    assert.equal(tripped.status, 503);
+    assert.equal(tripped.json.error.data.error_code, "CIRCUIT_BREAKER_OPEN");
+  });
+
+  it("enforces Teams HMAC verification and Qdrant identity-scoped RAG filtering", () => {
+    const teams = app.get(TeamsCardAdapter);
+    const cfg = app.get(GatewayConfigService);
+    const payload = JSON.stringify({ request_id: "REQ-1", decision: "APPROVED" });
+    const sig = hmacSha256Hex(payload, cfg.config.hitlHmacSecret);
+    assert.equal(teams.verifyCallbackSignature(payload, `HMAC ${sig}`), true);
+    assert.equal(teams.verifyCallbackSignature(payload, "HMAC badsig"), false);
+
+    const qdrant = app.get(QdrantRagConnector);
+    const filter = qdrant.buildIdentityScopedFilter({
+      tenantId: "t-1",
+      idpGroups: ["finance-managers"],
+      classification: "INTERNAL_CONFIDENTIAL",
+    }) as { must: Array<{ key: string }> };
+    assert.equal(filter.must.length, 3);
+    assert.equal(filter.must[0].key, "tenant_id");
+    assert.equal(filter.must[1].key, "allowed_idp_groups");
+  });
+
+  it("enforces per-principal rate limiting -> returns HTTP 429 RATE_LIMIT_EXCEEDED", async () => {
+    const cfg = app.get(GatewayConfigService);
+    const origMax = cfg.config.rateLimitRequestsPerMin;
+    cfg.config.rateLimitRequestsPerMin = 1;
+    const juniorToken = await getPkceToken("junior-sales");
+    const first = await postMcp(
+      { jsonrpc: "2.0", id: "rl-1", method: "tools/list" },
+      juniorToken,
+    );
+    // Earlier test already consumed 1 call for jamie.rep@company.com, so either 1st or 2nd triggers 429
+    const second =
+      first.status === 429
+        ? first
+        : await postMcp({ jsonrpc: "2.0", id: "rl-2", method: "tools/list" }, juniorToken);
+    assert.equal(second.status, 429);
+    assert.equal(second.json.error.data.error_code, "RATE_LIMIT_EXCEEDED");
+    cfg.config.rateLimitRequestsPerMin = origMax;
+  });
+
+  it("serves Prometheus /metrics, 12-field audit CSV/NDJSON exports, and Monthly ROI", async () => {
+    const mRes = await fetch(`${baseUrl}/metrics`);
+    assert.equal(mRes.status, 200);
+    const mText = await mRes.text();
+    assert.ok(mText.includes("verigate_mcp_requests_total"));
+    assert.ok(mText.includes("verigate_security_blocks_total"));
+    assert.ok(mText.includes("verigate_pii_redacted_total"));
+
+    const csvRes = await fetch(`${baseUrl}/api/v1/audit/logs/export?format=csv`);
+    assert.equal(csvRes.status, 200);
+    assert.ok((await csvRes.text()).startsWith("event_id,timestamp,agent_client_id"));
+
+    const roiRes = await fetch(`${baseUrl}/api/v1/reports/monthly-roi`);
+    assert.equal(roiRes.status, 200);
+    const roi = (await roiRes.json()) as any;
+    assert.ok(roi.blocked_security_events >= 4);
+    assert.equal(roi.hitl_approved_count, 1);
+  });
+});
