@@ -1,5 +1,5 @@
 -- Verigate — ClickHouse Analytical Audit Schema (Tier 2/3 High-Volume)
--- Hardened per Audit Issue #5:
+-- Hardened per Audit Issue #5 + Live ClickHouse 24.8 Smoke Test:
 --   1. ReplacingMergeTree(ingest_version) deduplicates at-least-once writes keyed on event_id.
 --   2. GDPR Art. 17 safe: stores HMAC-pseudonymized principal_token instead of raw email.
 --   3. Unified fields with PostgreSQL audit_logs_12field: request_correlation_id,
@@ -8,6 +8,9 @@
 --   5. Cold S3 WORM archive TTL policy (no destructive hard-delete at 365 days).
 --   6. daily_governance_stats uses AggregatingMergeTree() with SimpleAggregateFunction /
 --      quantileState(0.95) instead of invalid SummingMergeTree() + AggregateFunction.
+--   7. MV uses constant timezone 'UTC' in toDate(timestamp, 'UTC') because ClickHouse requires
+--      the timezone argument to toDate() to be a compile-time constant (query-time local cutoffs
+--      can filter/group raw rows per tenant).
 
 CREATE DATABASE IF NOT EXISTS mcp_analytics;
 
@@ -52,7 +55,6 @@ SETTINGS
 
 -- Note: Query deduped rows using `SELECT ... FROM mcp_analytics.audit_logs_12field_ch FINAL`
 -- or an argMax(..., ingest_version) subquery for low-latency analytics.
--- Note: For tenant-local month-end ROI cutoffs, compute `toDate(timestamp, tenant_tz)`.
 
 CREATE TABLE IF NOT EXISTS mcp_analytics.daily_governance_stats (
     stat_date Date,
@@ -76,7 +78,7 @@ SETTINGS index_granularity = 8192;
 CREATE MATERIALIZED VIEW IF NOT EXISTS mcp_analytics.mv_daily_governance_stats
 TO mcp_analytics.daily_governance_stats AS
 SELECT
-    toDate(timestamp, tenant_tz) AS stat_date,
+    toDate(timestamp, 'UTC') AS stat_date,
     tenant_id,
     tenant_tz,
     tool_name,

@@ -28,7 +28,7 @@ async function run() {
       params: { name: "crm.get_overdue_accounts", arguments: { min_overdue_usd: 25000, limit: 100 } },
     }),
   }).then((r) => r.json() as Promise<Record<string, any>>);
-  console.log("[verify-e2e] Read metadata:", readRes.result._metadata);
+  console.log("[verify-e2e] Read metadata:", readRes.result._meta);
 
   const logs = await fetch(`${baseUrl}/api/v1/audit/logs?limit=5`).then(
     (r) => r.json() as Promise<{ total: number }>,
