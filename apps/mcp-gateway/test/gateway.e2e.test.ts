@@ -85,6 +85,75 @@ describe("Verigate 6-Layer Zero-Trust MCP Gateway Full Production E2E", () => {
     assert.equal(readyJson.pinned_tools_count, 8);
   });
 
+  it("blocks unauthenticated POST/GET/DELETE /mcp, untrusted Origin, cross-user session hijack & RL wipe", async () => {
+    const sseUnauth = await fetch(`${baseUrl}/mcp`, { method: "GET" });
+    assert.equal(sseUnauth.status, 401);
+    assert.ok((sseUnauth.headers.get("www-authenticate") || "").includes("oauth-protected-resource"));
+
+    const delUnauth = await fetch(`${baseUrl}/mcp`, {
+      method: "DELETE",
+      headers: { "Mcp-Session-Id": "sess-1" },
+    });
+    assert.equal(delUnauth.status, 401);
+
+    const salesToken = await getPkceToken("sales-ops");
+    const badOrigin = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${salesToken}`,
+        Origin: "https://evil.example",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: "orig-1", method: "ping" }),
+    });
+    assert.equal(badOrigin.status, 403);
+
+    const pingRes = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${salesToken}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: "ping-1", method: "ping" }),
+    });
+    assert.equal(pingRes.status, 200);
+    const salesSessionId = pingRes.headers.get("mcp-session-id") || "";
+    assert.ok(salesSessionId.length > 0);
+
+    const notifRes = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${salesToken}`,
+        "Mcp-Session-Id": salesSessionId,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    });
+    assert.equal(notifRes.status, 202);
+
+    // Cross-user session hijack attempt must return 403
+    const juniorToken = await getPkceToken("junior-sales");
+    const hijackDel = await fetch(`${baseUrl}/mcp`, {
+      method: "DELETE",
+      headers: {
+        Authorization: `Bearer ${juniorToken}`,
+        "Mcp-Session-Id": salesSessionId,
+      },
+    });
+    assert.equal(hijackDel.status, 403);
+
+    // Owner deleting own session succeeds and preserves rate-limit quotas
+    const ownDel = await fetch(`${baseUrl}/mcp`, {
+      method: "DELETE",
+      headers: {
+        Authorization: `Bearer ${salesToken}`,
+        "Mcp-Session-Id": salesSessionId,
+      },
+    });
+    assert.equal(ownDel.status, 200);
+    assert.equal(((await ownDel.json()) as any).quotas_preserved, true);
+  });
+
   it("blocks unauthenticated MCP calls with HTTP 401 UNAUTHENTICATED", async () => {
     const { status, json } = await postMcp({
       jsonrpc: "2.0",
@@ -133,10 +202,10 @@ describe("Verigate 6-Layer Zero-Trust MCP Gateway Full Production E2E", () => {
       salesToken,
     );
     assert.equal(status, 200);
-    assert.equal(json.result._metadata.schema_sha256_verified, true);
-    assert.equal(json.result._metadata.input_schema_validated, true);
-    assert.ok(json.result._metadata.pii_redacted_count > 0);
-    assert.ok(json.result._metadata.prompt_injection_warnings >= 1);
+    assert.equal(json.result._meta.schema_sha256_verified, true);
+    assert.equal(json.result._meta.input_schema_validated, true);
+    assert.ok(json.result._meta.pii_redacted_count > 0);
+    assert.ok(json.result._meta.prompt_injection_warnings >= 1);
 
     const payload = JSON.parse(json.result.content[0].text) as any;
     assert.equal(payload.pagination.hard_cap, 25);
