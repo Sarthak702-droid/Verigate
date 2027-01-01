@@ -26,9 +26,13 @@ variable "mcp_domain" {
 }
 
 variable "rds_master_password" {
-  type      = string
-  sensitive = true
-  default   = "REPLACE_VIA_TFVARS_OR_SECRETS_MANAGER"
+  type        = string
+  sensitive   = true
+  description = "Master password supplied via TF_VAR_rds_master_password or Secrets Manager (no literal default allowed)."
+  validation {
+    condition     = length(var.rds_master_password) >= 16
+    error_message = "rds_master_password must be at least 16 characters and supplied via a secret store."
+  }
 }
 
 provider "aws" {
@@ -89,18 +93,22 @@ resource "aws_db_subnet_group" "rds_subnets" {
 }
 
 resource "aws_db_instance" "verigate_pg" {
-  identifier             = "verigate-${var.client_slug}-pg"
-  engine                 = "postgres"
-  engine_version         = "16.4"
-  instance_class         = "db.t4g.small"
-  allocated_storage      = 20
-  storage_encrypted      = true
-  publicly_accessible    = false
-  db_name                = "verigate"
-  username               = "postgres"
-  password               = var.rds_master_password
-  db_subnet_group_name   = aws_db_subnet_group.rds_subnets.name
-  skip_final_snapshot    = true
+  identifier                = "verigate-${var.client_slug}-pg"
+  engine                    = "postgres"
+  engine_version            = "16.4"
+  instance_class            = "db.t4g.small"
+  allocated_storage         = 20
+  storage_encrypted         = true
+  publicly_accessible       = false
+  multi_az                  = true
+  backup_retention_period   = 7
+  deletion_protection       = true
+  db_name                   = "verigate"
+  username                  = "postgres"
+  password                  = var.rds_master_password
+  db_subnet_group_name      = aws_db_subnet_group.rds_subnets.name
+  skip_final_snapshot       = false
+  final_snapshot_identifier = "verigate-${var.client_slug}-pg-final"
 }
 
 resource "aws_iam_role" "gateway_task_role" {
