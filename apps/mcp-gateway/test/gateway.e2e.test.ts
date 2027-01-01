@@ -9,7 +9,8 @@ import { CircuitBreakerService } from "../src/edge/circuit-breaker.service";
 import { GatewayConfigService } from "../src/config/gateway-config.service";
 import { QdrantRagConnector } from "../src/connectors/enterprise-connectors";
 import { TeamsCardAdapter } from "../src/hitl/teams-card.adapter";
-import { hmacSha256Hex } from "@verigate/shared-types";
+import { computeHitlPayloadHmac, hmacSha256Hex } from "@verigate/shared-types";
+import { escapeSlackMrkdwn } from "../src/hitl/slack-card.adapter";
 
 let app: INestApplication;
 let baseUrl: string;
@@ -318,6 +319,7 @@ describe("Verigate 6-Layer Zero-Trust MCP Gateway Full Production E2E", () => {
     const listRes = await fetch(`${baseUrl}/api/v1/hitl/requests`);
     const listJson = (await listRes.json()) as any;
     const found = listJson.requests.find((r: any) => r.request_id === lastHitlId);
+    assert.ok(/^REQ-\d{8}-[A-F0-9]{8}$/.test(lastHitlId), `Unexpected HITL ID format: ${lastHitlId}`);
     assert.ok(found.teams_adaptive_card.attachments[0].content.type === "AdaptiveCard");
     lastHitlHmac = found.payload_hmac_sha256;
 
@@ -414,13 +416,30 @@ describe("Verigate 6-Layer Zero-Trust MCP Gateway Full Production E2E", () => {
     assert.equal(tripped.json.error.data.error_code, "CIRCUIT_BREAKER_OPEN");
   });
 
-  it("enforces Teams HMAC verification and Qdrant identity-scoped RAG filtering", () => {
+  it("enforces Teams HMAC verification and Qdrant identity-scoped RAG filtering", async () => {
     const teams = app.get(TeamsCardAdapter);
     const cfg = app.get(GatewayConfigService);
     const payload = JSON.stringify({ request_id: "REQ-1", decision: "APPROVED" });
     const sig = hmacSha256Hex(payload, cfg.config.hitlHmacSecret);
     assert.equal(teams.verifyCallbackSignature(payload, `HMAC ${sig}`), true);
     assert.equal(teams.verifyCallbackSignature(payload, "HMAC badsig"), false);
+
+    // Teams HTTP endpoint MUST reject missing Authorization header (no optional HMAC bypass!)
+    const missingTeamsAuth = await fetch(`${baseUrl}/api/v1/hitl/teams/callback`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: payload,
+    });
+    assert.equal(missingTeamsAuth.status, 401);
+
+    // Canonical JSON HMAC must not suffer delimiter collision
+    const h1 = computeHitlPayloadHmac({ requestId: "REQ|1", toolName: "ab", canonicalArgsHash: "x", requesterPrincipal: "u", policyVersion: "v1", expiresAt: "t" }, "s");
+    const h2 = computeHitlPayloadHmac({ requestId: "REQ", toolName: "1|ab", canonicalArgsHash: "x", requesterPrincipal: "u", policyVersion: "v1", expiresAt: "t" }, "s");
+    assert.notEqual(h1, h2);
+
+    // Slack mrkdwn injection neutralized
+    assert.ok(!escapeSlackMrkdwn("<!channel> <https://evil.com|Click>\u202E").includes("<!channel>"));
+    assert.ok(!escapeSlackMrkdwn("\u202Etest").includes("\u202E"));
 
     const qdrant = app.get(QdrantRagConnector);
     const filter = qdrant.buildIdentityScopedFilter({
