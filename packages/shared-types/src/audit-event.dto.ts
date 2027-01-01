@@ -38,6 +38,7 @@ export type DelegationChain = z.infer<typeof DelegationChainSchema>;
  */
 export const AuditEvent12FieldSchema = z.object({
   event_id: z.string().uuid(),
+  request_correlation_id: z.string().optional(),
   tenant_id: z.string().uuid(),
   timestamp: z.string().datetime(),
   agent_client_id: z.string().min(1).max(64),

@@ -11,14 +11,37 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "min_overdue_usd": { "type": "number", "minimum": 0, "default": 25000 },
-        "include_tax_id": { "type": "boolean", "default": false },
-        "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 25 },
-        "cursor": { "type": ["string", "null"], "default": null }
+        "min_overdue_usd": {
+          "type": "number",
+          "minimum": 0,
+          "default": 25000
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "default": 25
+        },
+        "cursor": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
       }
     },
-    "pii_fields": ["ssn_tax_id", "tax_id", "salary_notes", "billing_email", "phone"],
-    "untrusted_text_fields": ["internal_notes", "last_email_snippet"],
+    "pii_fields": [
+      "ssn_tax_id",
+      "tax_id",
+      "salary_notes",
+      "billing_email",
+      "phone"
+    ],
+    "untrusted_text_fields": [
+      "internal_notes",
+      "last_email_snippet"
+    ],
     "required_approver_group": null,
     "is_active": true
   },
@@ -33,13 +56,28 @@
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["account_query"],
+      "required": [
+        "account_query"
+      ],
       "properties": {
-        "account_query": { "type": "string", "minLength": 1, "maxLength": 120 }
+        "account_query": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        }
       }
     },
-    "pii_fields": ["ssn_tax_id", "tax_id", "salary_notes", "billing_email", "phone"],
-    "untrusted_text_fields": ["internal_notes", "last_email_snippet"],
+    "pii_fields": [
+      "ssn_tax_id",
+      "tax_id",
+      "salary_notes",
+      "billing_email",
+      "phone"
+    ],
+    "untrusted_text_fields": [
+      "internal_notes",
+      "last_email_snippet"
+    ],
     "required_approver_group": null,
     "is_active": true
   },
@@ -55,14 +93,41 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "account_name": { "type": "string" },
-        "status": { "type": "string", "enum": ["OPEN", "OVERDUE", "CREDITED", "PAID"] },
-        "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 25 },
-        "cursor": { "type": ["string", "null"], "default": null }
+        "account_name": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "OPEN",
+            "OVERDUE",
+            "CREDITED",
+            "PAID"
+          ]
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "default": 25
+        },
+        "cursor": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
       }
     },
-    "pii_fields": ["tax_id", "bank_iban"],
-    "untrusted_text_fields": ["memo", "customer_note"],
+    "pii_fields": [
+      "tax_id",
+      "bank_iban"
+    ],
+    "untrusted_text_fields": [
+      "memo",
+      "customer_note"
+    ],
     "required_approver_group": null,
     "is_active": true
   },
@@ -77,13 +142,24 @@
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["account_name"],
+      "required": [
+        "account_name"
+      ],
       "properties": {
-        "account_name": { "type": "string", "minLength": 1 }
+        "account_name": {
+          "type": "string",
+          "minLength": 1
+        }
       }
     },
-    "pii_fields": ["tax_id", "bank_iban"],
-    "untrusted_text_fields": ["memo", "customer_note"],
+    "pii_fields": [
+      "tax_id",
+      "bank_iban"
+    ],
+    "untrusted_text_fields": [
+      "memo",
+      "customer_note"
+    ],
     "required_approver_group": null,
     "is_active": true
   },
@@ -98,15 +174,37 @@
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["account_id", "new_stage", "reason"],
+      "required": [
+        "account_id",
+        "new_stage",
+        "reason"
+      ],
       "properties": {
-        "account_id": { "type": "string" },
-        "new_stage": { "type": "string", "enum": ["DISCOVERY", "PROPOSAL", "NEGOTIATION", "CLOSED_WON", "CLOSED_LOST", "AT_RISK"] },
-        "reason": { "type": "string", "minLength": 3, "maxLength": 300 }
+        "account_id": {
+          "type": "string"
+        },
+        "new_stage": {
+          "type": "string",
+          "enum": [
+            "DISCOVERY",
+            "PROPOSAL",
+            "NEGOTIATION",
+            "CLOSED_WON",
+            "CLOSED_LOST",
+            "AT_RISK"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 300
+        }
       }
     },
     "pii_fields": [],
-    "untrusted_text_fields": ["reason"],
+    "untrusted_text_fields": [
+      "reason"
+    ],
     "required_approver_group": "ops-admins",
     "is_active": true
   },
@@ -121,17 +219,43 @@
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["account_name", "invoice_id", "amount_usd", "new_status"],
+      "required": [
+        "account_name",
+        "invoice_id",
+        "amount_usd",
+        "new_status"
+      ],
       "properties": {
-        "account_name": { "type": "string", "minLength": 1 },
-        "invoice_id": { "type": "string", "pattern": "^INV-[0-9]+$" },
-        "amount_usd": { "type": "number", "exclusiveMinimum": 0, "maximum": 250000 },
-        "new_status": { "type": "string", "enum": ["credited", "partially_credited"] },
-        "reason": { "type": "string", "maxLength": 300 }
+        "account_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "invoice_id": {
+          "type": "string",
+          "pattern": "^INV-[0-9]+$"
+        },
+        "amount_usd": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 250000
+        },
+        "new_status": {
+          "type": "string",
+          "enum": [
+            "credited",
+            "partially_credited"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 300
+        }
       }
     },
     "pii_fields": [],
-    "untrusted_text_fields": ["reason"],
+    "untrusted_text_fields": [
+      "reason"
+    ],
     "required_approver_group": "finance-managers",
     "is_active": true
   },
@@ -146,15 +270,35 @@
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["invoice_id", "status"],
+      "required": [
+        "invoice_id",
+        "status"
+      ],
       "properties": {
-        "invoice_id": { "type": "string", "pattern": "^INV-[0-9]+$" },
-        "status": { "type": "string", "enum": ["OPEN", "OVERDUE", "CREDITED", "PAID", "DISPUTED"] },
-        "note": { "type": "string", "maxLength": 300 }
+        "invoice_id": {
+          "type": "string",
+          "pattern": "^INV-[0-9]+$"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "OPEN",
+            "OVERDUE",
+            "CREDITED",
+            "PAID",
+            "DISPUTED"
+          ]
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 300
+        }
       }
     },
     "pii_fields": [],
-    "untrusted_text_fields": ["note"],
+    "untrusted_text_fields": [
+      "note"
+    ],
     "required_approver_group": "finance-managers",
     "is_active": true
   },
@@ -169,15 +313,32 @@
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["to_email", "subject", "body"],
+      "required": [
+        "to_email",
+        "subject",
+        "body"
+      ],
       "properties": {
-        "to_email": { "type": "string", "format": "email" },
-        "subject": { "type": "string", "minLength": 1, "maxLength": 160 },
-        "body": { "type": "string", "minLength": 1, "maxLength": 2000 }
+        "to_email": {
+          "type": "string",
+          "format": "email"
+        },
+        "subject": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "body": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        }
       }
     },
     "pii_fields": [],
-    "untrusted_text_fields": ["body"],
+    "untrusted_text_fields": [
+      "body"
+    ],
     "required_approver_group": "ops-admins",
     "is_active": true
   }
