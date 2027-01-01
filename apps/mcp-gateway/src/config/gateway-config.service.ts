@@ -37,10 +37,19 @@ export interface GatewayConfig {
   rateLimitRequestsPerMin: number;
   rateLimitDailyTokenBudget: number;
   paginationHardCap: number;
+  maxCursorOffset: number;
   hitlApprovalTtlMinutes: number;
   allowedOrigins: string[];
   manifestsDir: string;
 }
+
+const DEV_DEFAULT_SECRETS = new Set([
+  "verigate-dev-tool-pin-secret-change-in-prod-32bytes",
+  "verigate-dev-hitl-hmac-secret-change-in-prod-32bytes",
+  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "verigate-dev-internal-bridge-secret-change-in-prod",
+  "verigate-dev-slack-signing-secret-change-in-prod",
+]);
 
 @Injectable()
 export class GatewayConfigService {
@@ -97,6 +106,7 @@ export class GatewayConfigService {
       rateLimitRequestsPerMin: Number(process.env.RATE_LIMIT_REQUESTS_PER_MIN || 60),
       rateLimitDailyTokenBudget: Number(process.env.RATE_LIMIT_DAILY_TOKEN_BUDGET || 500000),
       paginationHardCap: Math.min(50, Math.max(1, Number(process.env.PAGINATION_HARD_CAP || 25))),
+      maxCursorOffset: Math.min(5000, Math.max(50, Number(process.env.MAX_CURSOR_OFFSET || 500))),
       hitlApprovalTtlMinutes: Number(process.env.HITL_APPROVAL_TTL_MINUTES || 60),
       allowedOrigins: (
         process.env.ALLOWED_ORIGINS || "http://localhost:3000,http://localhost:3100"
@@ -107,5 +117,28 @@ export class GatewayConfigService {
       manifestsDir:
         process.env.MANIFESTS_DIR || resolve(process.cwd(), "../../packages/tool-manifests"),
     };
+
+    if (process.env.NODE_ENV === "production") {
+      this.assertProductionSecrets();
+    }
+  }
+
+  private assertProductionSecrets(): void {
+    const required: Array<[string, string]> = [
+      ["TOOL_PIN_HMAC_SECRET", this.config.toolPinHmacSecret],
+      ["HITL_HMAC_SECRET", this.config.hitlHmacSecret],
+      ["HITL_PAYLOAD_ENC_KEY", this.config.hitlPayloadEncKey],
+      ["INTERNAL_BRIDGE_SECRET", this.config.internalBridgeSecret],
+      ["SLACK_SIGNING_SECRET", this.config.slackSigningSecret],
+    ];
+    const invalid = required
+      .filter(([, val]) => !val || val.length < 24 || DEV_DEFAULT_SECRETS.has(val))
+      .map(([name]) => name);
+
+    if (invalid.length > 0) {
+      throw new Error(
+        `Refusing to start in NODE_ENV=production with default/weak secrets: ${invalid.join(", ")}`,
+      );
+    }
   }
 }

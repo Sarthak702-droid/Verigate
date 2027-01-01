@@ -1,12 +1,21 @@
 import { Injectable } from "@nestjs/common";
 import type { AuditEvent12Field } from "@verigate/shared-types";
 
-function escapeCsvCell(val: unknown): string {
-  const s = val === null || val === undefined ? "" : String(val);
-  if (s.includes(",") || s.includes('"') || s.includes("\n")) {
-    return `"${s.replace(/"/g, '""')}"`;
+const CSV_FORMULA_PREFIX = /^[=+\-@\t\r]/;
+
+export function escapeCsvCell(val: unknown): string {
+  const raw = val === null || val === undefined ? "" : String(val);
+  // Neutralize CSV Formula Injection (CWE-1236) in Excel / LibreOffice / Google Sheets
+  const neutralized = CSV_FORMULA_PREFIX.test(raw) ? `'${raw}` : raw;
+  if (
+    neutralized.includes(",") ||
+    neutralized.includes('"') ||
+    neutralized.includes("\n") ||
+    neutralized.includes("\r")
+  ) {
+    return `"${neutralized.replace(/"/g, '""')}"`;
   }
-  return s;
+  return neutralized;
 }
 
 @Injectable()
