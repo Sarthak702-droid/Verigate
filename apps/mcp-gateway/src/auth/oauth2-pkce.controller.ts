@@ -4,9 +4,11 @@ import {
   Controller,
   ForbiddenException,
   Get,
+  Headers,
   HttpCode,
   Post,
   Query,
+  UnauthorizedException,
 } from "@nestjs/common";
 import { createHash, randomBytes } from "node:crypto";
 import { lookup } from "node:dns/promises";
@@ -15,8 +17,38 @@ import { constantTimeHexEqual } from "@verigate/shared-types";
 import { GatewayConfigService } from "../config/gateway-config.service";
 import { StateStoreService } from "../storage/state-store.service";
 import { DEMO_PERSONAS, JwksVerifierService } from "./jwks-verifier.service";
+import {
+  RFC7523_CLIENT_ASSERTION_TYPE,
+  resolveM2mClient,
+  validateM2mRequestedScope,
+  verifyM2mClientSecret,
+  verifyPrivateKeyJwtAssertion,
+} from "./m2m-clients";
 
 const MAX_CIMD_BYTES = 64 * 1024;
+
+function decodeFormComponent(value: string): string {
+  try {
+    return decodeURIComponent(value.replace(/\+/g, " "));
+  } catch {
+    return value;
+  }
+}
+
+function parseBasicAuthHeader(authHeader?: string): { clientId: string; clientSecret: string } | null {
+  if (!authHeader) return null;
+  const match = /^Basic\s+(.+)$/i.exec(authHeader.trim());
+  if (!match) return null;
+  const decoded = Buffer.from(match[1].trim(), "base64").toString("utf8");
+  const sep = decoded.indexOf(":");
+  if (sep <= 0) {
+    throw new UnauthorizedException("invalid_client: Malformed Basic Authorization header.");
+  }
+  return {
+    clientId: decodeFormComponent(decoded.slice(0, sep)),
+    clientSecret: decodeFormComponent(decoded.slice(sep + 1)),
+  };
+}
 
 export function isBlockedSsrfIp(rawIp: string): boolean {
   const ip = rawIp.trim().toLowerCase();
@@ -90,10 +122,16 @@ export class OAuth2PkceController {
       response_types_supported: ["code"],
       grant_types_supported: [
         "authorization_code",
+        "client_credentials",
         "urn:ietf:params:oauth:grant-type:token-exchange",
       ],
       code_challenge_methods_supported: ["S256"],
-      token_endpoint_auth_methods_supported: ["none", "private_key_jwt", "client_secret_basic"],
+      token_endpoint_auth_methods_supported: [
+        "none",
+        "private_key_jwt",
+        "client_secret_basic",
+        "client_secret_post",
+      ],
       client_id_metadata_document_supported: true,
       scopes_supported: ["mcp:read", "mcp:write:hitl", "audit:read", "audit:export", "admin:policy"],
     };
@@ -248,8 +286,15 @@ export class OAuth2PkceController {
 
   @Post("oauth/token")
   @HttpCode(200)
-  token(@Body() body: Record<string, string>) {
+  async token(
+    @Body() body: Record<string, string>,
+    @Headers("authorization") authHeader?: string,
+  ) {
     const grantType = body.grant_type || "";
+
+    if (grantType === "client_credentials") {
+      return this.handleClientCredentialsGrant(body, authHeader);
+    }
 
     if (grantType === "authorization_code") {
       const code = body.code || "";
@@ -320,7 +365,125 @@ export class OAuth2PkceController {
     }
 
     throw new BadRequestException(
-      "Supported grant_types: authorization_code (PKCE S256).",
+      "Supported grant_types: authorization_code (PKCE S256), client_credentials (M2M).",
     );
+  }
+
+  private async handleClientCredentialsGrant(
+    body: Record<string, string>,
+    authHeader?: string,
+  ) {
+    const basic = parseBasicAuthHeader(authHeader);
+    const bodyClientId = typeof body.client_id === "string" ? body.client_id.trim() : "";
+
+    if (basic && bodyClientId && basic.clientId !== bodyClientId) {
+      throw new BadRequestException(
+        "invalid_request: client_id mismatch between Authorization header and request body.",
+      );
+    }
+
+    const clientAssertionType = body.client_assertion_type || "";
+    const clientAssertion = body.client_assertion || "";
+    let assertionSub = "";
+    if (!basic?.clientId && !bodyClientId && clientAssertion) {
+      const parts = clientAssertion.split(".");
+      if (parts.length === 3) {
+        try {
+          const pad = parts[1] + "=".repeat((4 - (parts[1].length % 4)) % 4);
+          const payload = JSON.parse(
+            Buffer.from(pad.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8"),
+          );
+          if (typeof payload.sub === "string") assertionSub = payload.sub.trim();
+        } catch {
+          // Will be rejected by verifyPrivateKeyJwtAssertion / missing clientId check
+        }
+      }
+    }
+    const clientId = basic?.clientId || bodyClientId || assertionSub;
+
+    if (!clientId) {
+      throw new UnauthorizedException("invalid_client: Missing client_id.");
+    }
+
+    const client = resolveM2mClient(clientId, this.cfg.config.oauthM2mClientsJson);
+    if (!client) {
+      throw new UnauthorizedException(
+        `invalid_client: Unknown or unauthorized M2M client '${clientId}'.`,
+      );
+    }
+
+    // Method 1: RFC 7523 private_key_jwt
+    if (clientAssertionType || clientAssertion) {
+      if (clientAssertionType !== RFC7523_CLIENT_ASSERTION_TYPE || !clientAssertion) {
+        throw new UnauthorizedException(
+          `invalid_client: Expected client_assertion_type='${RFC7523_CLIENT_ASSERTION_TYPE}' with client_assertion.`,
+        );
+      }
+      if (!client.public_key_pem) {
+        throw new UnauthorizedException(
+          `invalid_client: private_key_jwt is not configured for client '${client.client_id}'.`,
+        );
+      }
+      let verified: { jti: string; ttlSeconds: number };
+      try {
+        verified = verifyPrivateKeyJwtAssertion({
+          assertion: clientAssertion,
+          expectedClientId: client.client_id,
+          publicKeyPem: client.public_key_pem,
+          allowedAudiences: [
+            this.cfg.config.oauthIssuer,
+            `${this.cfg.config.oauthIssuer.replace(/\/$/, "")}/oauth/token`,
+            `${this.cfg.config.publicBaseUrl.replace(/\/$/, "")}/oauth/token`,
+          ],
+        });
+      } catch (err) {
+        throw new UnauthorizedException(
+          `invalid_client: ${err instanceof Error ? err.message : "Invalid client_assertion."}`,
+        );
+      }
+      const fresh = await this.store.acquireLockAsync(
+        `oauth:m2m:jti:${client.client_id}:${verified.jti}`,
+        "1",
+        verified.ttlSeconds,
+      );
+      if (!fresh) {
+        throw new UnauthorizedException(
+          "invalid_client: Replayed private_key_jwt assertion (jti already consumed).",
+        );
+      }
+    } else {
+      // Method 2: client_secret_basic / client_secret_post with constant-time verification
+      const providedSecret = basic?.clientSecret || body.client_secret || "";
+      if (!client.secret || !verifyM2mClientSecret(providedSecret, client.secret)) {
+        throw new UnauthorizedException(
+          "invalid_client: Client authentication failed.",
+        );
+      }
+    }
+
+    const scopeCheck = validateM2mRequestedScope(client, body.scope);
+    if (!scopeCheck.ok) {
+      throw new BadRequestException(scopeCheck.error);
+    }
+
+    const ttlSeconds = Math.min(900, Math.max(300, this.cfg.config.oauthM2mJwtTtlSeconds));
+    const servicePrincipal = `svc:${client.client_id}`;
+    const issued = this.jwks.issueAccessToken({
+      sub: servicePrincipal,
+      email: servicePrincipal,
+      name: `Service Account (${client.client_id})`,
+      groups: client.groups,
+      clientId: client.client_id,
+      scope: scopeCheck.scope,
+      ttlSeconds,
+      tokenMode: "SCOPED_GROUP_SERVICE_ACCOUNT",
+    });
+
+    return {
+      ...issued,
+      scope: scopeCheck.scope,
+      token_mode: "SCOPED_GROUP_SERVICE_ACCOUNT" as const,
+      principal: servicePrincipal,
+    };
   }
 }

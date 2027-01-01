@@ -103,6 +103,7 @@ export function toneForStatus(status: string): SemanticTone {
     [
       "PENDING_HITL",
       "PENDING",
+      "EXECUTING",
       "HITL_WRITE",
       "AT_RISK",
       "OVERDUE",
@@ -113,7 +114,7 @@ export function toneForStatus(status: string): SemanticTone {
   ) {
     return "amber";
   }
-  if (["DENY", "TAMPERED", "BLOCKED", "REJECTED", "ERROR"].includes(s)) {
+  if (["DENY", "TAMPERED", "BLOCKED", "REJECTED", "ERROR", "FAILED", "DEAD_LETTER"].includes(s)) {
     return "rose";
   }
   return "slate";

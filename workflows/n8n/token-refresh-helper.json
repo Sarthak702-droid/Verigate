@@ -1,0 +1,400 @@
+{
+  "name": "Verigate — Token Refresh Helper (OAuth 2.1 M2M Sub-Workflow)",
+  "nodes": [
+    {
+      "parameters": {
+        "workflowInputs": {
+          "values": [
+            {
+              "name": "client_id",
+              "type": "string"
+            },
+            {
+              "name": "scope",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "id": "trigger-subworkflow",
+      "name": "Execute Workflow Trigger",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        160,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const allowed = new Set(['n8n-hygiene-worker', 'n8n-recon-worker', 'n8n-inbox-orders']);\nconst input = $input.first().json || {};\nconst clientId = String(input.client_id || '').trim();\nif (!allowed.has(clientId)) {\n  throw new Error('Unsupported or unauthorized M2M client_id for MCP Gateway: ' + (clientId || 'empty'));\n}\nconst scope = String(input.scope || '').trim();\nconst cacheKey = `${clientId}::${scope || 'default'}`;\nconst staticData = $getWorkflowStaticData('global');\nconst tokens = staticData.tokens && typeof staticData.tokens === 'object' ? staticData.tokens : {};\nconst entry = tokens[cacheKey];\nconst now = Date.now();\nif (entry && typeof entry.access_token === 'string' && typeof entry.expires_at_ms === 'number' && entry.expires_at_ms - 60000 > now) {\n  const remainingSec = Math.max(1, Math.floor((entry.expires_at_ms - now) / 1000));\n  return [{ json: { cache_hit: true, cache_key: cacheKey, client_id: clientId, scope, access_token: entry.access_token, expires_in: remainingSec } }];\n}\nreturn [{ json: { cache_hit: false, cache_key: cacheKey, client_id: clientId, scope } }];"
+      },
+      "id": "check-token-cache",
+      "name": "Check Token Cache (exp - 60s)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        380,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cache-hit-bool",
+              "leftValue": "={{ $json.cache_hit }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "if-cache-hit",
+      "name": "Cache Hit?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        600,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first().json || {};\nreturn [{ json: { access_token: item.access_token, expires_in: item.expires_in } }];"
+      },
+      "id": "return-cached-token",
+      "name": "Return Cached Token",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        860,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.client_id }}",
+                    "rightValue": "n8n-hygiene-worker",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "n8n-hygiene-worker"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.client_id }}",
+                    "rightValue": "n8n-recon-worker",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "n8n-recon-worker"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.client_id }}",
+                    "rightValue": "n8n-inbox-orders",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "n8n-inbox-orders"
+            }
+          ]
+        }
+      },
+      "id": "route-by-worker",
+      "name": "Route by Worker client_id",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        840,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://mcp-gateway:3100/oauth/token",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "grant_type",
+              "value": "client_credentials"
+            },
+            {
+              "name": "scope",
+              "value": "={{ $json.scope }}"
+            }
+          ]
+        }
+      },
+      "id": "fetch-hygiene-token",
+      "name": "POST /oauth/token (n8n-hygiene-worker)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "position": [
+        1120,
+        260
+      ],
+      "credentials": {
+        "httpBasicAuth": {
+          "name": "Verigate M2M — n8n-hygiene-worker"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://mcp-gateway:3100/oauth/token",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "grant_type",
+              "value": "client_credentials"
+            },
+            {
+              "name": "scope",
+              "value": "={{ $json.scope }}"
+            }
+          ]
+        }
+      },
+      "id": "fetch-recon-token",
+      "name": "POST /oauth/token (n8n-recon-worker)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "position": [
+        1120,
+        440
+      ],
+      "credentials": {
+        "httpBasicAuth": {
+          "name": "Verigate M2M — n8n-recon-worker"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://mcp-gateway:3100/oauth/token",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "grant_type",
+              "value": "client_credentials"
+            },
+            {
+              "name": "scope",
+              "value": "={{ $json.scope }}"
+            }
+          ]
+        }
+      },
+      "id": "fetch-inbox-token",
+      "name": "POST /oauth/token (n8n-inbox-orders)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "position": [
+        1120,
+        620
+      ],
+      "credentials": {
+        "httpBasicAuth": {
+          "name": "Verigate M2M — n8n-inbox-orders"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const meta = $('Check Token Cache (exp - 60s)').first().json;\nconst res = $input.first().json || {};\nif (typeof res.access_token !== 'string' || !res.access_token) {\n  throw new Error('OAuth /oauth/token response missing access_token');\n}\nconst expiresIn = Number(res.expires_in);\nif (!Number.isFinite(expiresIn) || expiresIn <= 0) {\n  throw new Error('OAuth /oauth/token response missing valid expires_in');\n}\nconst staticData = $getWorkflowStaticData('global');\nif (!staticData.tokens || typeof staticData.tokens !== 'object') {\n  staticData.tokens = {};\n}\nstaticData.tokens[meta.cache_key] = {\n  access_token: res.access_token,\n  expires_at_ms: Date.now() + expiresIn * 1000,\n};\nreturn [{ json: { access_token: res.access_token, expires_in: expiresIn } }];"
+      },
+      "id": "cache-and-format-token",
+      "name": "Cache & Format Token Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1400,
+        440
+      ]
+    }
+  ],
+  "connections": {
+    "Execute Workflow Trigger": {
+      "main": [
+        [
+          {
+            "node": "Check Token Cache (exp - 60s)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Token Cache (exp - 60s)": {
+      "main": [
+        [
+          {
+            "node": "Cache Hit?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cache Hit?": {
+      "main": [
+        [
+          {
+            "node": "Return Cached Token",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Route by Worker client_id",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by Worker client_id": {
+      "main": [
+        [
+          {
+            "node": "POST /oauth/token (n8n-hygiene-worker)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "POST /oauth/token (n8n-recon-worker)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "POST /oauth/token (n8n-inbox-orders)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "POST /oauth/token (n8n-hygiene-worker)": {
+      "main": [
+        [
+          {
+            "node": "Cache & Format Token Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "POST /oauth/token (n8n-recon-worker)": {
+      "main": [
+        [
+          {
+            "node": "Cache & Format Token Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "POST /oauth/token (n8n-inbox-orders)": {
+      "main": [
+        [
+          {
+            "node": "Cache & Format Token Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

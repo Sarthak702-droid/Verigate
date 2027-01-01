@@ -3,8 +3,11 @@ import { randomBytes, randomUUID } from "node:crypto";
 import {
   buildHitlCanonicalPayload,
   canonicalizeJson,
+  constantTimeHexEqual,
   sha256Hex,
   type HitlApprovalRequest,
+  type HitlOutboxPayload,
+  type HitlOutboxRow,
   type ToolManifestEntry,
 } from "@verigate/shared-types";
 import { GatewayConfigService } from "../config/gateway-config.service";
@@ -22,7 +25,22 @@ export interface DecisionOutcome {
   errorCode?: string;
   message: string;
   request?: HitlApprovalRequest;
+  outboxId?: string;
   executionResult?: Record<string, unknown>;
+}
+
+export interface N8nExecutionCallbackOutcome {
+  ok: boolean;
+  httpStatus: number;
+  idempotent?: boolean;
+  errorCode?: string;
+  message?: string;
+  request_id: string;
+  status: string;
+  workflow_run_id: string | null;
+  executed_at?: string | null;
+  execution_result?: Record<string, unknown>;
+  verified_at: string;
 }
 
 @Injectable()
@@ -99,6 +117,7 @@ export class HitlStateMachineService {
     const request: HitlApprovalRequest = {
       request_id: reqId,
       tenant_id: tenantId,
+      idempotency_key: null,
       requester_principal: params.principal.email,
       agent_client_id: params.principal.client_id,
       tool_name: params.tool.tool_name,
@@ -116,6 +135,8 @@ export class HitlStateMachineService {
       channel_message_ts: null,
       approver_principal: null,
       decision_reason: null,
+      execution_attempts: 0,
+      last_error: null,
       required_approver_group: params.requiredApproverGroup,
       created_at: createdAt,
       expires_at: expiresAt,
@@ -151,7 +172,7 @@ export class HitlStateMachineService {
     const lockKey = `hitl:lock:${params.requestId}`;
     const lockToken = randomUUID();
 
-    if (!this.store.acquireLock(lockKey, lockToken, 120)) {
+    if (!(await this.store.acquireLockAsync(lockKey, lockToken, 120))) {
       return {
         ok: false,
         httpStatus: 409,
@@ -161,7 +182,7 @@ export class HitlStateMachineService {
     }
 
     try {
-      const req = this.store.getHitlRequest(params.requestId);
+      const req = await this.store.getHitlRequestFromDb(params.requestId);
       if (!req) {
         return {
           ok: false,
@@ -243,6 +264,20 @@ export class HitlStateMachineService {
         };
       }
 
+      // Machine-to-machine service accounts (svc:*) can NEVER approve HITL write gates
+      if (
+        params.decision === "APPROVED" &&
+        params.approverPrincipal.trim().toLowerCase().startsWith("svc:")
+      ) {
+        return {
+          ok: false,
+          httpStatus: 403,
+          errorCode: "FORBIDDEN_RBAC",
+          message: `Service account '${params.approverPrincipal}' is prohibited from approving HITL write requests.`,
+          request: req,
+        };
+      }
+
       // Verify approver group membership when approving
       if (
         params.decision === "APPROVED" &&
@@ -262,10 +297,11 @@ export class HitlStateMachineService {
       // Decrypt & re-verify canonical JSON HMAC-SHA256 payload integrity
       const decryptedArgs = this.signer.decryptArgs(req.args_encrypted_payload);
       const canonicalArgsHash = sha256Hex(canonicalizeJson(decryptedArgs));
+      const keyId = req.hmac_key_id || "k1";
       const hmacOk = this.signer.verifyPayload(
         {
           tenantId: req.tenant_id,
-          keyId: req.hmac_key_id || "k1",
+          keyId,
           requestId: req.request_id,
           toolName: req.tool_name,
           canonicalArgsHash,
@@ -336,116 +372,104 @@ export class HitlStateMachineService {
         };
       }
 
-      // Atomic FSM transitions: PENDING -> APPROVED -> EXECUTING -> EXECUTED | FAILED
+      const idempotencyKey = `hitl:${req.request_id}:${req.payload_hmac_sha256.slice(0, 12)}`;
+      req.idempotency_key = idempotencyKey;
+
+      // Single-writer execution contract:
+      // - HITL_EXECUTION_MODE=n8n -> persist EXECUTING + hitl_outbox(PENDING) in ONE DB transaction.
+      //   Never call connector.executeApprovedWrite() here; n8n executes ERP write & calls back
+      //   POST /api/v1/internal/n8n/execute to transition EXECUTING -> EXECUTED | FAILED.
+      if (this.cfg.config.hitlExecutionMode === "n8n") {
+        if (!this.cfg.config.n8nHitlExecuteWebhookUrl) {
+          return {
+            ok: false,
+            httpStatus: 500,
+            errorCode: "HITL_MISCONFIGURED",
+            message:
+              "HITL_EXECUTION_MODE=n8n requires N8N_HITL_EXECUTE_WEBHOOK_URL to be configured.",
+          };
+        }
+
+        const canonicalPayload = buildHitlCanonicalPayload({
+          tenantId: req.tenant_id,
+          keyId,
+          requestId: req.request_id,
+          toolName: req.tool_name,
+          canonicalArgsHash,
+          requesterPrincipal: req.requester_principal,
+          policyVersion: req.policy_id_version,
+          expiresAt: req.expires_at,
+        });
+
+        const outboxPayload: HitlOutboxPayload = {
+          request_id: req.request_id,
+          tenant_id: req.tenant_id,
+          key_id: keyId,
+          tool_name: req.tool_name,
+          policy_version: req.policy_id_version,
+          requester_principal: req.requester_principal,
+          approver_principal: params.approverPrincipal,
+          expires_at: req.expires_at,
+          args: decryptedArgs,
+          canonical_args_hash: canonicalArgsHash,
+          canonical_payload: canonicalPayload,
+          payload_hmac_sha256: req.payload_hmac_sha256,
+          idempotency_key: idempotencyKey,
+        };
+
+        const nowIso = new Date().toISOString();
+        const outboxRow: HitlOutboxRow = {
+          outbox_id: randomUUID(),
+          tenant_id: req.tenant_id,
+          request_id: req.request_id,
+          payload_json: outboxPayload,
+          status: "PENDING",
+          attempts: 0,
+          next_attempt_at: nowIso,
+          created_at: nowIso,
+        };
+
+        req.status = "EXECUTING";
+        req.execution_attempts = 0;
+        req.last_error = null;
+
+        await this.store.transitionHitlToExecutingAndEnqueueOutbox(req, outboxRow);
+        this.emitResolution(req);
+        this.logger.log(
+          `HITL ${req.request_id} APPROVED by ${params.approverPrincipal} & queued in hitl_outbox (${outboxRow.outbox_id}) for n8n execution.`,
+        );
+
+        return {
+          ok: true,
+          httpStatus: 202,
+          errorCode: "EXECUTION_QUEUED",
+          message: `Request ${req.request_id} approved by ${params.approverPrincipal} and queued in hitl_outbox for single-writer n8n execution.`,
+          request: { ...req },
+          outboxId: outboxRow.outbox_id,
+        };
+      }
+
+      // Standalone/demo mode: HITL_EXECUTION_MODE=in_process
       req.status = "APPROVED";
       await this.store.saveHitlRequest(req);
       req.status = "EXECUTING";
       await this.store.saveHitlRequest(req);
 
-      const idempotencyKey = `hitl:${req.request_id}:${req.payload_hmac_sha256.slice(0, 12)}`;
       let executionResult: Record<string, unknown>;
       try {
-        if (this.cfg.config.hitlExecutionMode === "n8n") {
-          const webhookUrl = this.cfg.config.n8nHitlExecuteWebhookUrl;
-          if (!webhookUrl) {
-            throw new Error(
-              "HITL_EXECUTION_MODE=n8n requires N8N_HITL_EXECUTE_WEBHOOK_URL to be configured.",
-            );
-          }
-          const canonicalPayload = buildHitlCanonicalPayload({
-            tenantId: req.tenant_id,
-            keyId: req.hmac_key_id || "k1",
-            requestId: req.request_id,
-            toolName: req.tool_name,
-            canonicalArgsHash,
-            requesterPrincipal: req.requester_principal,
-            policyVersion: req.policy_id_version,
-            expiresAt: req.expires_at,
-          });
-
-          let res: Response;
-          try {
-            res = await fetch(webhookUrl, {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                "X-Internal-Bridge-Secret": this.cfg.config.internalBridgeSecret,
-              },
-              body: JSON.stringify({
-                request_id: req.request_id,
-                tool_name: req.tool_name,
-                arguments: decryptedArgs,
-                payload_hmac_sha256: req.payload_hmac_sha256,
-                canonical_payload: canonicalPayload,
-                approver_principal: params.approverPrincipal,
-                idempotency_key: idempotencyKey,
-              }),
-              signal: AbortSignal.timeout(5000),
-            });
-          } catch (transportErr) {
-            // Timeout/connection drop after dispatch is ambiguous: keep EXECUTING for reconciliation
-            req.decision_reason = `Ambiguous n8n dispatch outcome (${transportErr instanceof Error ? transportErr.message : transportErr}); reconcile with idempotency key ${idempotencyKey}.`;
-            await this.store.saveHitlRequest(req);
-            this.emitResolution(req);
-            return {
-              ok: true,
-              httpStatus: 202,
-              errorCode: "EXECUTION_PENDING_RECONCILIATION",
-              message: req.decision_reason,
-              request: req,
-            };
-          }
-
-          if (!res.ok) {
-            const errText = await res.text().catch(() => "");
-            throw new Error(
-              `n8n HITL webhook returned HTTP ${res.status}${errText ? `: ${errText.slice(0, 200)}` : ""}`,
-            );
-          }
-
-          let parsedBody: unknown;
-          try {
-            const rawText = await res.text();
-            if (!rawText.trim()) {
-              throw new Error("empty completion body");
-            }
-            parsedBody = JSON.parse(rawText);
-          } catch (readErr) {
-            // HTTP 200 with unreadable/empty/invalid JSON is ambiguous — never manufacture ok: true
-            req.decision_reason = `Ambiguous n8n completion response (${readErr instanceof Error ? readErr.message : readErr}); reconcile with idempotency key ${idempotencyKey}.`;
-            await this.store.saveHitlRequest(req);
-            this.emitResolution(req);
-            return {
-              ok: true,
-              httpStatus: 202,
-              errorCode: "EXECUTION_PENDING_RECONCILIATION",
-              message: req.decision_reason,
-              request: req,
-            };
-          }
-
-          if (
-            !parsedBody ||
-            typeof parsedBody !== "object" ||
-            Array.isArray(parsedBody) ||
-            (parsedBody as Record<string, unknown>).ok !== true
-          ) {
-            throw new Error("n8n HITL webhook returned an invalid or unsuccessful completion payload.");
-          }
-          executionResult = parsedBody as Record<string, unknown>;
-        } else {
-          executionResult = await this.connector.executeApprovedWrite(
-            req.tool_name,
-            decryptedArgs,
-            idempotencyKey,
-          );
-        }
+        executionResult = await this.connector.executeApprovedWrite(
+          req.tool_name,
+          decryptedArgs,
+          idempotencyKey,
+        );
         req.status = "EXECUTED";
         req.executed_at = new Date().toISOString();
+        req.last_error = null;
         await this.store.saveHitlRequest(req);
       } catch (err) {
         req.status = "FAILED";
-        req.decision_reason = `Downstream write failed: ${err instanceof Error ? err.message : err}`;
+        req.last_error = err instanceof Error ? err.message : String(err);
+        req.decision_reason = `Downstream write failed: ${req.last_error}`;
         await this.store.saveHitlRequest(req);
         this.emitResolution(req);
         return {
@@ -465,8 +489,8 @@ export class HitlStateMachineService {
           subject: req.requester_principal,
           email: req.requester_principal,
           groups: params.approverGroups,
-          token_mode: "OBO_RFC8693",
-          delegated_scope: `hitl_approved_by:${params.approverPrincipal}`,
+          token_mode: req.requester_principal.startsWith("svc:") ? "SCOPED_GROUP_SERVICE_ACCOUNT" : "OBO_RFC8693",
+            delegated_scope: `hitl_approved_by:${params.approverPrincipal}`,
           request_id: randomUUID(),
         },
         tool_name: req.tool_name,
@@ -493,7 +517,254 @@ export class HitlStateMachineService {
         executionResult,
       };
     } finally {
-      this.store.releaseLock(lockKey, lockToken);
+      await this.store.releaseLockAsync(lockKey, lockToken);
     }
+  }
+
+  /**
+   * Authoritative completion callback from n8n executor (POST /api/v1/internal/n8n/execute).
+   * Verifies payload HMAC, transitions EXECUTING -> EXECUTED | FAILED idempotently,
+   * emits SSE hitl_update, and records the 12-field EXECUTE_WRITE audit event once.
+   */
+  async completeN8nExecution(params: {
+    requestId: string;
+    payloadHmacSha256: string;
+    workflowRunId?: string | null;
+    outcome: "EXECUTED" | "FAILED";
+    executionResult?: Record<string, unknown>;
+    errorMessage?: string;
+  }): Promise<N8nExecutionCallbackOutcome> {
+    const verifiedAt = new Date().toISOString();
+    const lockKey = `hitl:lock:${params.requestId}`;
+    const lockToken = randomUUID();
+
+    if (!(await this.store.acquireLockAsync(lockKey, lockToken, 60))) {
+      return {
+        ok: false,
+        httpStatus: 409,
+        errorCode: "HITL_LOCK_BUSY",
+        message: `Approval ${params.requestId} is currently being updated; retry callback.`,
+        request_id: params.requestId,
+        status: "EXECUTING",
+        workflow_run_id: params.workflowRunId || null,
+        verified_at: verifiedAt,
+      };
+    }
+
+    try {
+      const req = await this.store.getHitlRequestFromDb(params.requestId);
+      if (
+        !req ||
+        !params.payloadHmacSha256 ||
+        !constantTimeHexEqual(req.payload_hmac_sha256, params.payloadHmacSha256)
+      ) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          errorCode: "INVALID_SIGNATURE",
+          message: "HITL cryptographic HMAC verification failed.",
+          request_id: params.requestId,
+          status: req?.status || "UNKNOWN",
+          workflow_run_id: params.workflowRunId || null,
+          verified_at: verifiedAt,
+        };
+      }
+
+      // Idempotent replay handling: already EXECUTED (or already FAILED with FAILED callback)
+      if (req.status === "EXECUTED") {
+        return {
+          ok: true,
+          httpStatus: 200,
+          idempotent: true,
+          request_id: req.request_id,
+          status: req.status,
+          workflow_run_id: params.workflowRunId || null,
+          executed_at: req.executed_at,
+          verified_at: verifiedAt,
+        };
+      }
+      if (req.status === "FAILED" && params.outcome === "FAILED") {
+        return {
+          ok: true,
+          httpStatus: 200,
+          idempotent: true,
+          request_id: req.request_id,
+          status: req.status,
+          workflow_run_id: params.workflowRunId || null,
+          executed_at: req.executed_at,
+          verified_at: verifiedAt,
+        };
+      }
+
+      if (req.status !== "EXECUTING") {
+        return {
+          ok: false,
+          httpStatus: 409,
+          errorCode: "HITL_INVALID_STATE",
+          message: `Cannot transition HITL request ${req.request_id} from ${req.status} to ${params.outcome}.`,
+          request_id: req.request_id,
+          status: req.status,
+          workflow_run_id: params.workflowRunId || null,
+          executed_at: req.executed_at,
+          verified_at: verifiedAt,
+        };
+      }
+
+      let canonicalArgsHash: string;
+      try {
+        const decryptedArgs = this.signer.decryptArgs(req.args_encrypted_payload);
+        canonicalArgsHash = sha256Hex(canonicalizeJson(decryptedArgs));
+      } catch {
+        canonicalArgsHash = sha256Hex(canonicalizeJson(req.args_sanitized_json));
+      }
+
+      const runTag = params.workflowRunId ? ` (n8n run ${params.workflowRunId})` : "";
+      const latencyMs = req.decided_at ? Math.max(0, Date.now() - Date.parse(req.decided_at)) : 0;
+
+      if (params.outcome === "EXECUTED") {
+        req.status = "EXECUTED";
+        req.executed_at = verifiedAt;
+        req.last_error = null;
+        if (params.workflowRunId) {
+          req.decision_reason = `${req.decision_reason || "Approved"} | Executed via n8n run ${params.workflowRunId}`;
+        }
+        await this.store.saveHitlRequest(req);
+
+        await this.audit.log({
+          agent_client_id: req.agent_client_id,
+          human_principal: req.requester_principal,
+          delegation_chain: {
+            idp_provider: this.cfg.config.idpProvider,
+            issuer: this.cfg.config.oauthIssuer,
+            subject: req.requester_principal,
+            email: req.requester_principal,
+            groups: req.required_approver_group ? [req.required_approver_group] : [],
+            token_mode: req.requester_principal.startsWith("svc:") ? "SCOPED_GROUP_SERVICE_ACCOUNT" : "OBO_RFC8693",
+            delegated_scope: `hitl_approved_by:${req.approver_principal || "unknown"}`,
+            request_id: params.workflowRunId || randomUUID(),
+          },
+          tool_name: req.tool_name,
+          sanitized_param_hash: canonicalArgsHash,
+          resource_id: req.resource_id,
+          normalized_action: "EXECUTE_WRITE",
+          policy_id_version: req.policy_id_version,
+          allow_deny: "ALLOW",
+          decision_reason: `HITL ${req.request_id} executed via n8n${runTag} after approval by ${req.approver_principal || "unknown"}.`,
+          execution_outcome: "SUCCESS",
+          latency_ms: latencyMs,
+          records_impacted_count: 1,
+        });
+
+        this.emitResolution(req);
+        this.logger.log(
+          `HITL ${req.request_id} EXECUTED callback received from n8n${runTag} on ${req.tool_name}.`,
+        );
+
+        return {
+          ok: true,
+          httpStatus: 200,
+          request_id: req.request_id,
+          status: req.status,
+          workflow_run_id: params.workflowRunId || null,
+          executed_at: req.executed_at,
+          ...(params.executionResult ? { execution_result: params.executionResult } : {}),
+          verified_at: verifiedAt,
+        };
+      }
+
+      // outcome === "FAILED"
+      const errMsg = params.errorMessage || "n8n executor reported failure";
+      req.status = "FAILED";
+      req.last_error = errMsg;
+      req.decision_reason = `HITL ${req.request_id} n8n execution failed${runTag}: ${errMsg}`;
+      await this.store.saveHitlRequest(req);
+
+      await this.audit.log({
+        agent_client_id: req.agent_client_id,
+        human_principal: req.requester_principal,
+        delegation_chain: {
+          idp_provider: this.cfg.config.idpProvider,
+          issuer: this.cfg.config.oauthIssuer,
+          subject: req.requester_principal,
+          email: req.requester_principal,
+          groups: req.required_approver_group ? [req.required_approver_group] : [],
+          token_mode: req.requester_principal.startsWith("svc:") ? "SCOPED_GROUP_SERVICE_ACCOUNT" : "OBO_RFC8693",
+            delegated_scope: `hitl_approved_by:${req.approver_principal || "unknown"}`,
+          request_id: params.workflowRunId || randomUUID(),
+        },
+        tool_name: req.tool_name,
+        sanitized_param_hash: canonicalArgsHash,
+        resource_id: req.resource_id,
+        normalized_action: "EXECUTE_WRITE",
+        policy_id_version: req.policy_id_version,
+        allow_deny: "ALLOW",
+        decision_reason: req.decision_reason,
+        execution_outcome: "ERROR",
+        latency_ms: latencyMs,
+        records_impacted_count: 0,
+      });
+
+      this.emitResolution(req);
+      this.logger.warn(
+        `HITL ${req.request_id} FAILED callback received from n8n${runTag}: ${errMsg}`,
+      );
+
+      return {
+        ok: true,
+        httpStatus: 200,
+        request_id: req.request_id,
+        status: req.status,
+        workflow_run_id: params.workflowRunId || null,
+        executed_at: req.executed_at,
+        verified_at: verifiedAt,
+      };
+    } finally {
+      await this.store.releaseLockAsync(lockKey, lockToken);
+    }
+  }
+
+  /**
+   * Called by HitlOutboxDispatcherService when an outbox row exhausts max attempts
+   * and transitions to DEAD_LETTER (marking the HITL request FAILED).
+   */
+  async notifyOutboxDeadLetter(req: HitlApprovalRequest, errorMessage: string): Promise<void> {
+    let canonicalArgsHash: string;
+    try {
+      const decryptedArgs = this.signer.decryptArgs(req.args_encrypted_payload);
+      canonicalArgsHash = sha256Hex(canonicalizeJson(decryptedArgs));
+    } catch {
+      canonicalArgsHash = sha256Hex(canonicalizeJson(req.args_sanitized_json));
+    }
+
+    await this.audit.log({
+      agent_client_id: req.agent_client_id,
+      human_principal: req.requester_principal,
+      delegation_chain: {
+        idp_provider: this.cfg.config.idpProvider,
+        issuer: this.cfg.config.oauthIssuer,
+        subject: req.requester_principal,
+        email: req.requester_principal,
+        groups: req.required_approver_group ? [req.required_approver_group] : [],
+        token_mode: req.requester_principal.startsWith("svc:") ? "SCOPED_GROUP_SERVICE_ACCOUNT" : "OBO_RFC8693",
+            delegated_scope: `hitl_approved_by:${req.approver_principal || "unknown"}`,
+        request_id: randomUUID(),
+      },
+      tool_name: req.tool_name,
+      sanitized_param_hash: canonicalArgsHash,
+      resource_id: req.resource_id,
+      normalized_action: "EXECUTE_WRITE",
+      policy_id_version: req.policy_id_version,
+      allow_deny: "ALLOW",
+      decision_reason:
+        req.decision_reason || `HITL ${req.request_id} outbox moved to DEAD_LETTER: ${errorMessage}`,
+      execution_outcome: "ERROR",
+      latency_ms: req.decided_at ? Math.max(0, Date.now() - Date.parse(req.decided_at)) : 0,
+      records_impacted_count: 0,
+    });
+
+    this.emitResolution(req);
+    this.logger.error(
+      `HITL ${req.request_id} outbox DEAD_LETTER after exhausting retries: ${errorMessage}`,
+    );
   }
 }

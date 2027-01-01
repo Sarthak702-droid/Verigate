@@ -6,6 +6,7 @@ const dataset = generateSeedDataset();
 const accounts: MockAccount[] = dataset.accounts;
 const invoices: MockInvoice[] = dataset.invoices;
 const processedIdempotencyKeys = new Map<string, unknown>();
+let creditMemoWriteHits = 0;
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, {
@@ -46,6 +47,8 @@ const server = createServer(async (req, res) => {
         service: "verigate-mock-erp",
         accounts_count: accounts.length,
         invoices_count: invoices.length,
+        credit_memo_hits: creditMemoWriteHits,
+        credit_memo_unique_keys: processedIdempotencyKeys.size,
       });
     }
 
@@ -82,6 +85,7 @@ const server = createServer(async (req, res) => {
     }
 
     if (url.pathname === "/api/credit-memo" && req.method === "POST") {
+      creditMemoWriteHits += 1;
       const idemKey = String(req.headers["x-idempotency-key"] || "");
       if (idemKey && processedIdempotencyKeys.has(idemKey)) {
         return sendJson(res, 200, processedIdempotencyKeys.get(idemKey));

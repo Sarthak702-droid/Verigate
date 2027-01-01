@@ -47,6 +47,7 @@ if [[ "$MODE" == "isolated" ]]; then
   export HITL_PAYLOAD_ENC_KEY="${HITL_PAYLOAD_ENC_KEY:-$(openssl rand -hex 32)}"
   export INTERNAL_BRIDGE_SECRET="${INTERNAL_BRIDGE_SECRET:-$(openssl rand -hex 32)}"
   export SLACK_SIGNING_SECRET="${SLACK_SIGNING_SECRET:-$(openssl rand -hex 32)}"
+  export OAUTH_JWT_PRIVATE_KEY_PEM="${OAUTH_JWT_PRIVATE_KEY_PEM:-$(openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 2>/dev/null)}"
   export N8N_DB_PASSWORD="${N8N_DB_PASSWORD:-$(openssl rand -hex 24)}"
   export N8N_VALKEY_PASSWORD="${N8N_VALKEY_PASSWORD:-$(openssl rand -hex 24)}"
   export N8N_ENCRYPTION_KEY="${N8N_ENCRYPTION_KEY:-$(openssl rand -base64 32)}"

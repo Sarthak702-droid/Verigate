@@ -51,6 +51,7 @@ export default function ApprovalsPage() {
           ok: boolean;
           message: string;
           errorCode?: string;
+          request?: { status?: string };
         }>(`/api/v1/hitl/requests/${requestId}/decide`, {
           method: "POST",
           body: JSON.stringify({ decision, approver_persona: persona }),
@@ -64,10 +65,21 @@ export default function ApprovalsPage() {
           );
           return;
         }
-        toast.success(
-          `#${requestId} ${decision === "APPROVED" ? "approved & executed" : "rejected"} by ${approverEmail}`,
+        const resolvedStatus = res.data.request?.status;
+        const statusLabel =
+          resolvedStatus === "EXECUTING"
+            ? "approved & queued for n8n execution"
+            : decision === "APPROVED"
+              ? "approved & executed"
+              : "rejected";
+        toast.success(`#${requestId} ${statusLabel} by ${approverEmail}`);
+        resolveHitlLocal(
+          requestId,
+          decision,
+          approverEmail,
+          res.data.message,
+          resolvedStatus,
         );
-        resolveHitlLocal(requestId, decision, approverEmail, res.data.message);
         await refreshAll();
         return;
       }

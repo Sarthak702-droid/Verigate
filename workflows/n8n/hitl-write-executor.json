@@ -1,5 +1,5 @@
 {
-  "name": "Verigate \u2014 HITL Write Executor (Post-Approval ERP Sync)",
+  "name": "Verigate — HITL Write Executor (Post-Approval ERP Sync)",
   "nodes": [
     {
       "parameters": {
@@ -14,7 +14,7 @@
       "type": "n8n-nodes-base.webhook",
       "typeVersion": 2,
       "position": [
-        200,
+        160,
         300
       ],
       "webhookId": "verigate-hitl-execute",
@@ -26,10 +26,23 @@
     },
     {
       "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst canonicalize = (v) => {\n  if (v === null || typeof v !== 'object') return JSON.stringify(v);\n  if (Array.isArray(v)) return '[' + v.map(canonicalize).join(',') + ']';\n  const keys = Object.keys(v).filter((k) => v[k] !== undefined).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));\n  return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalize(v[k])).join(',') + '}';\n};\nconst safeEqual = (a, b) => {\n  const ba = Buffer.from(String(a || ''), 'utf8');\n  const bb = Buffer.from(String(b || ''), 'utf8');\n  return ba.length === bb.length && ba.length > 0 && crypto.timingSafeEqual(ba, bb);\n};\nconst input = $input.first().json;\nconst body = input.body || input;\nconst required = ['request_id', 'tenant_id', 'key_id', 'tool_name', 'policy_version', 'requester_principal', 'approver_principal', 'expires_at', 'canonical_args_hash', 'payload_hmac_sha256', 'idempotency_key'];\nfor (const field of required) {\n  if (!body[field] || typeof body[field] !== 'string') {\n    throw new Error('Missing or invalid required HITL field: ' + field);\n  }\n}\nconst args = body.args && typeof body.args === 'object' && !Array.isArray(body.args) ? body.args : null;\nif (!args) {\n  throw new Error('Missing approved args object');\n}\nconst expMs = Date.parse(body.expires_at);\nif (!Number.isFinite(expMs) || Date.now() > expMs) {\n  throw new Error('HITL approval expired at ' + body.expires_at);\n}\nif (body.requester_principal.trim().toLowerCase() === body.approver_principal.trim().toLowerCase()) {\n  throw new Error('Separation of Duties violation: requester cannot approve own write');\n}\nconst recomputedArgsHash = crypto.createHash('sha256').update(canonicalize(args), 'utf8').digest('hex');\nif (!safeEqual(recomputedArgsHash, body.canonical_args_hash)) {\n  throw new Error('Approved args hash does not match canonical_args_hash (possible tampering)');\n}\nconst recomputedCanonicalPayload = canonicalize({\n  v: 2,\n  tenant_id: body.tenant_id,\n  key_id: body.key_id,\n  request_id: body.request_id,\n  tool_name: body.tool_name,\n  canonical_args_hash: recomputedArgsHash,\n  requester_principal: body.requester_principal,\n  policy_version: body.policy_version,\n  expires_at: body.expires_at,\n});\nif (body.canonical_payload !== undefined && !safeEqual(String(body.canonical_payload), recomputedCanonicalPayload)) {\n  throw new Error('Incoming canonical_payload does not match recomputed RFC 8785 payload v2');\n}\nreturn [{ json: { ...body, args, recomputed_canonical_args_hash: recomputedArgsHash, recomputed_canonical_payload: recomputedCanonicalPayload } }];"
+      },
+      "id": "recompute-canonical",
+      "name": "Recompute Canonical Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        380,
+        300
+      ]
+    },
+    {
+      "parameters": {
         "action": "hmac",
         "binaryData": false,
         "type": "SHA256",
-        "value": "={{ ($json.body || $json).canonical_payload || '' }}",
+        "value": "={{ $json.recomputed_canonical_payload || '' }}",
         "dataPropertyName": "expected_hmac_sha256",
         "encoding": "hex"
       },
@@ -38,7 +51,7 @@
       "type": "n8n-nodes-base.crypto",
       "typeVersion": 2,
       "position": [
-        440,
+        600,
         300
       ],
       "credentials": {
@@ -49,14 +62,14 @@
     },
     {
       "parameters": {
-        "jsCode": "const crypto = require('crypto');\nconst canonicalize = (v) => {\n  if (v === null || typeof v !== 'object') return JSON.stringify(v);\n  if (Array.isArray(v)) return '[' + v.map(canonicalize).join(',') + ']';\n  const keys = Object.keys(v).filter((k) => v[k] !== undefined).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));\n  return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalize(v[k])).join(',') + '}';\n};\nconst input = $input.first().json;\nconst body = input.body || input;\nconst expected = String(input.expected_hmac_sha256 || '');\nconst provided = String(body.payload_hmac_sha256 || '');\nconst safeEqual = (a, b) => {\n  const ba = Buffer.from(a, 'utf8');\n  const bb = Buffer.from(b, 'utf8');\n  return ba.length === bb.length && ba.length > 0 && crypto.timingSafeEqual(ba, bb);\n};\nif (!body.request_id || !provided || !body.canonical_payload) {\n  throw new Error('Missing cryptographic approval signature or canonical payload');\n}\nif (!expected || !safeEqual(provided, expected)) {\n  throw new Error('Invalid HITL HMAC-SHA256 approval signature');\n}\nconst canonical = JSON.parse(String(body.canonical_payload));\nif (canonical.request_id !== body.request_id || canonical.tool_name !== body.tool_name) {\n  throw new Error('Signed canonical_payload does not match request_id or tool_name');\n}\nconst args = body.arguments && typeof body.arguments === 'object' && !Array.isArray(body.arguments) ? body.arguments : null;\nif (!args) {\n  throw new Error('Missing approved arguments object');\n}\nconst argsHash = crypto.createHash('sha256').update(canonicalize(args), 'utf8').digest('hex');\nif (!safeEqual(argsHash, String(canonical.canonical_args_hash || ''))) {\n  throw new Error('Approved arguments hash does not match signed canonical_args_hash');\n}\nconst idempotencyKey = `hitl:${canonical.request_id}:${expected.slice(0, 12)}`;\nreturn [{ json: { ...args, request_id: canonical.request_id, idempotency_key: idempotencyKey, tool_name: canonical.tool_name, approver: body.approver_principal, verified: true, verified_at: new Date().toISOString() } }];"
+        "jsCode": "const crypto = require('crypto');\nconst safeEqual = (a, b) => {\n  const ba = Buffer.from(String(a || ''), 'utf8');\n  const bb = Buffer.from(String(b || ''), 'utf8');\n  return ba.length === bb.length && ba.length > 0 && crypto.timingSafeEqual(ba, bb);\n};\nconst payload = $('Recompute Canonical Payload').first().json;\nconst expected = String($input.first().json.expected_hmac_sha256 || '');\nconst provided = String(payload.payload_hmac_sha256 || '');\nif (!expected || !safeEqual(provided, expected)) {\n  throw new Error('Invalid HITL HMAC-SHA256 approval signature');\n}\nconst expMs = Date.parse(payload.expires_at);\nif (!Number.isFinite(expMs) || Date.now() > expMs) {\n  throw new Error('HITL approval expired prior to execution');\n}\nconst expectedIdemKey = `hitl:${payload.request_id}:${expected.slice(0, 12)}`;\nif (!safeEqual(payload.idempotency_key, expectedIdemKey)) {\n  throw new Error('idempotency_key mismatch against signed HMAC');\n}\nreturn [{ json: { ...payload.args, request_id: payload.request_id, tenant_id: payload.tenant_id, tool_name: payload.tool_name, requester_principal: payload.requester_principal, approver_principal: payload.approver_principal, payload_hmac_sha256: provided, idempotency_key: expectedIdemKey, verified: true, verified_at: new Date().toISOString() } }];"
       },
       "id": "verify-hmac",
       "name": "Verify Approval Signature",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        680,
+        820,
         300
       ]
     },
@@ -71,7 +84,7 @@
           "parameters": [
             {
               "name": "X-Idempotency-Key",
-              "value": "={{$json.idempotency_key || $json.request_id}}"
+              "value": "={{$json.idempotency_key}}"
             }
           ]
         },
@@ -83,8 +96,46 @@
       "name": "Execute Governed ERP Write",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
+      "onError": "continueRegularOutput",
       "position": [
-        940,
+        1040,
+        300
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "name": "Verigate Internal Bridge Secret"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const meta = $('Verify Approval Signature').first().json;\nconst res = $input.first().json || {};\nconst failed = Boolean(res.error) || res.ok === false;\nconst runId = typeof $execution !== 'undefined' && $execution && $execution.id ? String($execution.id) : null;\nconst errMessage = failed ? String((res.error && (res.error.message || res.error)) || res.message || 'ERP write failed') : undefined;\nconst callback = {\n  request_id: meta.request_id,\n  payload_hmac_sha256: meta.payload_hmac_sha256,\n  workflow_run_id: runId,\n  outcome: failed ? 'FAILED' : 'EXECUTED',\n};\nif (failed) {\n  callback.error_message = errMessage;\n} else {\n  callback.execution_result = res;\n}\nreturn [{ json: callback }];"
+      },
+      "id": "build-callback",
+      "name": "Build Gateway Callback",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1260,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://mcp-gateway:3100/api/v1/internal/n8n/execute",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}"
+      },
+      "id": "report-gateway",
+      "name": "Report Outcome to Gateway",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1480,
         300
       ],
       "credentials": {
@@ -96,6 +147,17 @@
   ],
   "connections": {
     "HITL Approval Webhook": {
+      "main": [
+        [
+          {
+            "node": "Recompute Canonical Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Recompute Canonical Payload": {
       "main": [
         [
           {
@@ -122,6 +184,28 @@
         [
           {
             "node": "Execute Governed ERP Write",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Execute Governed ERP Write": {
+      "main": [
+        [
+          {
+            "node": "Build Gateway Callback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Gateway Callback": {
+      "main": [
+        [
+          {
+            "node": "Report Outcome to Gateway",
             "type": "main",
             "index": 0
           }
