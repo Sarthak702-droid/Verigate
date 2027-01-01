@@ -100,6 +100,13 @@ export class JsonRpcRouterService {
       return this.rpcError(rpc.id, "RATE_LIMIT_EXCEEDED", rl.reason || "Rate limit exceeded");
     }
 
+    if (method === "ping") {
+      return {
+        httpStatus: 200,
+        body: { jsonrpc: "2.0", id: rpc.id ?? null, result: {} },
+      };
+    }
+
     if (method === "initialize") {
       const requestedRev =
         typeof rpc.params?.protocolVersion === "string"
@@ -153,7 +160,7 @@ export class JsonRpcRouterService {
           id: rpc.id ?? null,
           result: {
             tools: entitledTools,
-            _metadata: {
+            _meta: {
               filtered_for_principal: principal.email,
               idp_groups: principal.groups,
               dynamic_tool_registration: "BLOCKED",
@@ -331,7 +338,7 @@ export class JsonRpcRouterService {
             required_approver_group: proposed.request.required_approver_group,
             expires_at: proposed.request.expires_at,
             payload_hmac_preview: `${proposed.request.payload_hmac_sha256.slice(0, 16)}...`,
-            _metadata: {
+            _meta: {
               execution_outcome: "AWAITING_HITL",
               latency_ms: latencyMs,
               slack_delivered_externally: proposed.deliveredExternally,
@@ -457,7 +464,7 @@ export class JsonRpcRouterService {
           id: rpc.id ?? null,
           result: {
             content: [{ type: "text", text: JSON.stringify(responsePayload) }],
-            _metadata: {
+            _meta: {
               execution_outcome: "SUCCESS",
               latency_ms: latencyMs,
               pii_redacted_count: scrubbed.redactedCount,

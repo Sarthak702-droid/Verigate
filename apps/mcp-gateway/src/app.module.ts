@@ -94,14 +94,20 @@ export class AppModule implements OnModuleInit {
 
   onModuleInit(): void {
     this.hitl.onResolution((req) => {
-      this.sessions.broadcast("hitl_update", {
-        request_id: req.request_id,
-        status: req.status,
-        tool_name: req.tool_name,
-        approver_principal: req.approver_principal,
-        decided_at: req.decided_at,
-        executed_at: req.executed_at,
-      });
+      const principals = [req.requester_principal];
+      if (req.approver_principal) principals.push(req.approver_principal);
+      this.sessions.sendToPrincipals(
+        "hitl_update",
+        {
+          request_id: req.request_id,
+          status: req.status,
+          tool_name: req.tool_name,
+          approver_principal: req.approver_principal,
+          decided_at: req.decided_at,
+          executed_at: req.executed_at,
+        },
+        { tenantId: req.tenant_id, principals },
+      );
     });
   }
 }
