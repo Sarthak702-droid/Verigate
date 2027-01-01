@@ -114,10 +114,10 @@ docker compose -f infra/docker/docker-compose.yml --profile pii-ner up --build -
 |---|---|---|
 | `/.well-known/oauth-protected-resource` | `GET` | **RFC 9728** Protected Resource Metadata |
 | `/.well-known/oauth-authorization-server` | `GET` | **RFC 8414** Authorization Server Metadata |
-| `/oauth/authorize` · `/oauth/token` · `/oauth/jwks` | `GET/POST` | OAuth 2.1 + PKCE `S256` & RS256 JWKS |
+| `/oauth/authorize` · `/oauth/token` · `/.well-known/jwks.json` | `GET/POST` | OAuth 2.1 + PKCE `S256` & RS256 JWKS |
 | `/mcp` | `POST/GET/DELETE` | Streamable HTTP JSON-RPC 2.0, owner-scoped SSE & session close (preserves RL quotas) |
 | `/api/v1/hitl/requests` | `GET/POST` | Pending HITL approval queue & UI/webhook actions |
-| `/api/v1/hitl/slack/interactive` · `/teams/interactive` | `POST` | HMAC-verified webhook callbacks with 300s replay dedup |
+| `/api/v1/hitl/slack/interactive` · `/api/v1/hitl/teams/callback` | `POST` | HMAC-verified webhook callbacks with 300s replay dedup |
 | `/api/v1/audit/logs` · `/audit/logs/export` | `GET` | Signed-cursor audit query & CWE-1236-safe CSV / NDJSON export |
 | `/api/v1/governance/tools` · `/policies` | `GET` | Pinned tool manifest hashes, RBAC rules & circuit breakers |
 | `/api/v1/reports/monthly-roi` | `GET` | Executive ROI & governance metrics rollup |

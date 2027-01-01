@@ -262,6 +262,83 @@ export class StateStoreService implements OnModuleInit, OnModuleDestroy {
     })) as HitlApprovalRequest[];
   }
 
+  async aggregateMonthlyRoiFromDb(targetMonth: string): Promise<{
+    totalCalls: number;
+    blocked: number;
+    piiCount: number;
+    reads: number;
+    p95: number;
+    avg: number;
+    approved: number;
+    rejected: number;
+    pending: number;
+  } | null> {
+    if (!this.pgReady || !this.pool) return null;
+    const [y, m] = targetMonth.split("-").map(Number);
+    const startDate = new Date(0);
+    startDate.setUTCFullYear(y, m - 1, 1);
+    startDate.setUTCHours(0, 0, 0, 0);
+    const endDate = new Date(0);
+    endDate.setUTCFullYear(y, m, 1);
+    endDate.setUTCHours(0, 0, 0, 0);
+    const startIso = startDate.toISOString();
+    const endIso = endDate.toISOString();
+    const tenantId = this.cfg.config.defaultTenantId;
+
+    try {
+      const [auditAgg, hitlAgg] = await Promise.all([
+        this.pool.query(
+          `SELECT
+             COUNT(*)::int AS total_calls,
+             COUNT(*) FILTER (WHERE allow_deny = 'DENY')::int AS blocked,
+             COALESCE(SUM(pii_redacted_count), 0)::int AS pii_count,
+             COUNT(*) FILTER (WHERE normalized_action = 'READ')::int AS reads,
+             COALESCE(ROUND(AVG(latency_ms)), 0)::int AS avg_latency,
+             COALESCE((
+               SELECT s.latency_ms
+               FROM (
+                 SELECT latency_ms, ROW_NUMBER() OVER (ORDER BY latency_ms) - 1 AS rn, COUNT(*) OVER () AS cnt
+                 FROM audit_logs_12field
+                 WHERE tenant_id = $1 AND timestamp >= $2 AND timestamp < $3
+               ) s
+               WHERE s.rn = LEAST(s.cnt - 1, FLOOR(s.cnt * 0.95)::int)
+             ), 0)::int AS p95_latency
+           FROM audit_logs_12field
+           WHERE tenant_id = $1 AND timestamp >= $2 AND timestamp < $3`,
+          [tenantId, startIso, endIso],
+        ),
+        this.pool.query(
+          `SELECT
+             COUNT(*) FILTER (WHERE status IN ('APPROVED', 'EXECUTED'))::int AS approved,
+             COUNT(*) FILTER (WHERE status = 'REJECTED')::int AS rejected,
+             COUNT(*) FILTER (WHERE status = 'PENDING')::int AS pending
+           FROM hitl_approval_requests
+           WHERE tenant_id = $1 AND created_at >= $2 AND created_at < $3`,
+          [tenantId, startIso, endIso],
+        ),
+      ]);
+
+      const a = auditAgg.rows[0] || {};
+      const h = hitlAgg.rows[0] || {};
+      return {
+        totalCalls: Number(a.total_calls || 0),
+        blocked: Number(a.blocked || 0),
+        piiCount: Number(a.pii_count || 0),
+        reads: Number(a.reads || 0),
+        p95: Number(a.p95_latency || 0),
+        avg: Number(a.avg_latency || 0),
+        approved: Number(h.approved || 0),
+        rejected: Number(h.rejected || 0),
+        pending: Number(h.pending || 0),
+      };
+    } catch (err) {
+      this.logger.warn(
+        `Monthly ROI DB query failed, falling back to memory mirror: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return null;
+    }
+  }
+
   async upsertSiemCursor(targetSystem: string, eventId: string | null, timestamp: string): Promise<void> {
     this.siemCursors.set(targetSystem, { eventId, timestamp });
     if (this.pgReady && this.pool) {

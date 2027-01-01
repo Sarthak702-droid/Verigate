@@ -310,7 +310,7 @@ export default function OverviewPage() {
                     <span className="truncate font-mono">
                       {req.requester_principal}
                     </span>
-                    <span className="shrink-0 tabular-nums">
+                    <span className="shrink-0 tabular-nums" suppressHydrationWarning>
                       {formatRelativeTime(req.created_at)}
                     </span>
                   </div>

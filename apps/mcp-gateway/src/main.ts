@@ -33,12 +33,28 @@ async function bootstrap() {
   });
 
   const allowedOrigins = new Set(cfg.config.allowedOrigins);
+  // Reject disallowed browser Origins before dispatching ANY route (prevents CSRF on non-MCP endpoints)
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const origin = req.headers.origin;
+    if (!origin || allowedOrigins.has(origin)) {
+      return next();
+    }
+    return res.status(403).json({
+      jsonrpc: "2.0",
+      id: null,
+      error: {
+        code: -32003,
+        message: "Origin header rejected by gateway allowlist (DNS rebinding & CSRF protection).",
+        data: { error_code: "FORBIDDEN_ORIGIN" },
+      },
+    });
+  });
   app.enableCors({
     origin: (origin, callback) => {
       // Allow non-browser requests with no Origin header (e.g., CLI/mTLS/MCP hosts)
       if (!origin) return callback(null, true);
       if (allowedOrigins.has(origin)) return callback(null, true);
-      return callback(new Error(`Origin not allowed by CORS policy: ${origin}`), false);
+      return callback(null, false);
     },
     credentials: true,
     allowedHeaders: [

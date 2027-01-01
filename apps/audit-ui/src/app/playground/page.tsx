@@ -112,8 +112,8 @@ function HighlightedJson({ data }: { data: unknown }) {
     <pre className="max-h-[460px] overflow-auto rounded-b-md bg-[var(--vg-code-bg)] p-3 font-mono text-[11px] leading-[1.65] text-ink">
       {lines.map((line, i) => {
         const hasRedacted = line.includes("[REDACTED_PII");
-        const hasUntrusted = line.includes("<data untrusted");
-        const hasClamped = line.includes('"clamped": true');
+        const hasUntrusted = line.includes("<data untrusted") || /<data-[0-9a-f]{12}>/i.test(line);
+        const hasClamped = line.includes('"clamped": true') || line.includes('\\"clamped\\":true');
         if (hasRedacted) {
           const parts = line.split(/(\[REDACTED_PII[^\]]*\])/g);
           return (
@@ -166,12 +166,8 @@ export default function PlaygroundPage() {
   const [token, setToken] = useState<string | null>(null);
   const [authenticating, setAuthenticating] = useState(false);
   const [runningId, setRunningId] = useState<string | null>(null);
-  const [traces, setTraces] = useState<TraceEntry[]>([
-    PRELOADED_PLAYGROUND_TRACE as TraceEntry,
-  ]);
-  const [activeTraceId, setActiveTraceId] = useState<string>(
-    PRELOADED_PLAYGROUND_TRACE.id,
-  );
+  const [traces, setTraces] = useState<TraceEntry[]>([]);
+  const [activeTraceId, setActiveTraceId] = useState<string>("");
   const menuRef = useRef<HTMLDivElement>(null);
 
   const activePersona =
@@ -400,7 +396,7 @@ export default function PlaygroundPage() {
             },
           };
         } else {
-          piiCount = 14;
+          piiCount = PRELOADED_PLAYGROUND_TRACE.response.result._meta.pii_redacted_count;
           response = PRELOADED_PLAYGROUND_TRACE.response;
         }
       }
@@ -474,7 +470,7 @@ export default function PlaygroundPage() {
   const responseMeta = useMemo(() => {
     const str = JSON.stringify(activeTrace?.response || {});
     const redactedMatches = str.match(/\[REDACTED_PII[^\]]*\]/g) || [];
-    const clamped = str.includes('"clamped":true');
+    const clamped = str.includes('"clamped":true') || str.includes('\\"clamped\\":true');
     return {
       redactedCount: redactedMatches.length,
       clamped,
@@ -624,6 +620,20 @@ export default function PlaygroundPage() {
       </div>
 
       {/* Split-Pane JSON-RPC Inspector */}
+      {!activeTrace && (
+        <div className="vg-card p-8 text-center">
+          <p className="text-[13px] font-medium text-ink">
+            {gatewayOnline && token && !token.startsWith("local-obo-")
+              ? "Select a scenario above to send a live JSON-RPC 2.0 request to POST /mcp."
+              : "Select a scenario above to run a simulated local policy preview."}
+          </p>
+          <p className="mt-1 text-[12px] text-ink-muted">
+            {gatewayOnline && token && !token.startsWith("local-obo-")
+              ? "Responses display real gateway RBAC decisions, PII redaction tokens, nonce-tagged prompt-injection wrappers, and pagination clamps."
+              : "Gateway is offline or awaiting a token — responses are deterministic local simulations."}
+          </p>
+        </div>
+      )}
       {activeTrace && (
         <div className="grid gap-4 lg:grid-cols-2">
           {/* Left Pane: Request Payload + OAuth/OBO Headers */}

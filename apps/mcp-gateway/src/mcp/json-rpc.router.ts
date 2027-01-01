@@ -1,4 +1,4 @@
-import { Injectable, ServiceUnavailableException } from "@nestjs/common";
+import { BadRequestException, Injectable, ServiceUnavailableException } from "@nestjs/common";
 import {
   canonicalizeJson,
   MCP_ERROR_CODES,
@@ -381,13 +381,15 @@ export class JsonRpcRouterService {
                 text: `Action paused — pending manager approval [Request ID: #${proposed.request.request_id}]. A signed Block Kit card has been dispatched to ${this.cfg.config.slackApprovalChannel}. Execution will resume only after independent cryptographic approval.`,
               },
             ],
-            status: "PENDING_APPROVAL",
-            request_id: proposed.request.request_id,
-            policy_version: rbacDecision.policyVersion,
-            blast_radius_summary: proposed.request.blast_radius_summary,
-            required_approver_group: proposed.request.required_approver_group,
-            expires_at: proposed.request.expires_at,
-            payload_hmac_preview: `${proposed.request.payload_hmac_sha256.slice(0, 16)}...`,
+            structuredContent: {
+              status: "PENDING_APPROVAL",
+              request_id: proposed.request.request_id,
+              policy_version: rbacDecision.policyVersion,
+              blast_radius_summary: proposed.request.blast_radius_summary,
+              required_approver_group: proposed.request.required_approver_group,
+              expires_at: proposed.request.expires_at,
+              payload_hmac_preview: `${proposed.request.payload_hmac_sha256.slice(0, 16)}...`,
+            },
             _meta: {
               execution_outcome: "AWAITING_HITL",
               latency_ms: latencyMs,
@@ -529,6 +531,24 @@ export class JsonRpcRouterService {
         },
       };
     } catch (err) {
+      if (err instanceof BadRequestException) {
+        const msg = err.message || "Invalid request parameters";
+        await this.audit.log({
+          agent_client_id: principal.client_id,
+          human_principal: principal.email,
+          delegation_chain: delegation,
+          tool_name: toolName,
+          sanitized_param_hash: paramHash,
+          resource_id: null,
+          normalized_action: "DENY",
+          policy_id_version: rbacDecision.policyVersion,
+          allow_deny: "DENY",
+          decision_reason: msg,
+          execution_outcome: "ERROR",
+          latency_ms: Date.now() - startMs,
+        });
+        return this.rpcError(rpc.id, "INVALID_PARAMS", msg);
+      }
       if (err instanceof ServiceUnavailableException) {
         await this.audit.log({
           agent_client_id: principal.client_id,

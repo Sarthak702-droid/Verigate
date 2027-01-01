@@ -151,16 +151,43 @@ export class ApprovalWebhookController {
       });
     }
 
-    const payload =
-      typeof body.payload === "string"
-        ? (JSON.parse(body.payload) as Record<string, unknown>)
-        : body;
-    const actions = (payload.actions as Array<{ value?: string }>) || [];
-    const parsedAction = JSON.parse(actions[0]?.value || "{}") as {
-      request_id: string;
-      decision: "APPROVED" | "REJECTED";
-      hmac: string;
+    let payload: Record<string, unknown>;
+    try {
+      payload =
+        typeof body.payload === "string"
+          ? (JSON.parse(body.payload) as Record<string, unknown>)
+          : body;
+    } catch {
+      return res.status(400).json({
+        error: "INVALID_PAYLOAD",
+        message: "Malformed Slack payload JSON.",
+      });
+    }
+    const actions = Array.isArray(payload.actions)
+      ? (payload.actions as Array<{ value?: string }>)
+      : [];
+    let parsedAction: {
+      request_id?: string;
+      decision?: "APPROVED" | "REJECTED";
+      hmac?: string;
     };
+    try {
+      parsedAction = JSON.parse(actions[0]?.value || "{}");
+    } catch {
+      return res.status(400).json({
+        error: "INVALID_PAYLOAD",
+        message: "Malformed Slack action value JSON.",
+      });
+    }
+    if (
+      !parsedAction.request_id ||
+      (parsedAction.decision !== "APPROVED" && parsedAction.decision !== "REJECTED")
+    ) {
+      return res.status(400).json({
+        error: "INVALID_PAYLOAD",
+        message: "Slack action value must include request_id and decision (APPROVED|REJECTED).",
+      });
+    }
     const user = (payload.user as { id?: string; email?: string; username?: string }) || {};
     const approverEmail = user.email || user.username || user.id || "unknown-slack-user";
 

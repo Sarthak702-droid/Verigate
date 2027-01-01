@@ -15,33 +15,50 @@ import {
 import { useConsole } from "@/components/ConsoleStore";
 import { BrandMark, PageHeader, StatusBadge } from "@/components/ui";
 import {
-  BLENDED_HOURLY_RATE_USD,
   buildThirtyDaySeries,
   PLATFORM_MONTHLY_COST_USD,
 } from "@/lib/seed-telemetry";
 import { formatCurrency, formatInteger } from "@/lib/format";
 
 export default function ExecutiveReportPage() {
-  const { baselineRoi, sessionDelta, pendingHitlCount, theme } = useConsole();
+  const {
+    baselineRoi,
+    roiSource,
+    roiHourlyRate,
+    sessionDelta,
+    pendingHitlCount,
+    gatewayOnline,
+    theme,
+  } = useConsole();
+
+  const hasOfflineDelta =
+    sessionDelta.extraCalls > 0 ||
+    sessionDelta.extraBlocked > 0 ||
+    sessionDelta.extraPii > 0 ||
+    sessionDelta.extraApproved > 0 ||
+    sessionDelta.extraRejected > 0;
+  const isPureLive = roiSource === "live" && (gatewayOnline || !hasOfflineDelta);
 
   const metrics = useMemo(() => {
-    const totalCalls = baselineRoi.total_tool_calls + sessionDelta.extraCalls;
+    const delta = roiSource === "live" && gatewayOnline
+      ? { extraCalls: 0, extraBlocked: 0, extraPii: 0, extraApproved: 0, extraRejected: 0 }
+      : sessionDelta;
+    const totalCalls = baselineRoi.total_tool_calls + delta.extraCalls;
     const blocked =
-      baselineRoi.blocked_security_events + sessionDelta.extraBlocked;
+      baselineRoi.blocked_security_events + delta.extraBlocked;
     const piiRedacted =
-      baselineRoi.pii_redactions_count + sessionDelta.extraPii;
+      baselineRoi.pii_redactions_count + delta.extraPii;
     const hitlApproved =
-      baselineRoi.hitl_approved_count + sessionDelta.extraApproved;
+      baselineRoi.hitl_approved_count + delta.extraApproved;
     const hitlRejected =
-      baselineRoi.hitl_rejected_count + sessionDelta.extraRejected;
+      baselineRoi.hitl_rejected_count + delta.extraRejected;
+    const deltaHours = delta.extraCalls * 0.03 + delta.extraApproved * 0.25;
     const hoursSaved = Number(
-      (
-        baselineRoi.estimated_hours_saved +
-        sessionDelta.extraCalls * 0.03 +
-        sessionDelta.extraApproved * 0.25
-      ).toFixed(1),
+      (baselineRoi.estimated_hours_saved + deltaHours).toFixed(1),
     );
-    const avoidedCostUsd = hoursSaved * BLENDED_HOURLY_RATE_USD;
+    const hourlyRate = roiHourlyRate;
+    const avoidedCostUsd =
+      baselineRoi.estimated_payroll_saved_usd + deltaHours * hourlyRate;
     const netValueUsd = avoidedCostUsd - PLATFORM_MONTHLY_COST_USD;
     const roiMultiple =
       Math.round((avoidedCostUsd / PLATFORM_MONTHLY_COST_USD) * 10) / 10;
@@ -52,15 +69,19 @@ export default function ExecutiveReportPage() {
       piiRedacted,
       hitlApproved,
       hitlRejected,
-      hitlPending: pendingHitlCount,
+      hitlPending: isPureLive ? baselineRoi.hitl_pending_count : pendingHitlCount,
       hoursSaved,
+      hourlyRate,
       avoidedCostUsd,
       netValueUsd,
       roiMultiple,
     };
-  }, [baselineRoi, sessionDelta, pendingHitlCount]);
+  }, [baselineRoi, roiSource, isPureLive, roiHourlyRate, sessionDelta, pendingHitlCount, gatewayOnline]);
 
-  const chartSeries = useMemo(() => buildThirtyDaySeries(), []);
+  const chartSeries = useMemo(
+    () => buildThirtyDaySeries(baselineRoi.generated_at),
+    [baselineRoi.generated_at],
+  );
   const isDark = theme === "dark";
   const gridColor = isDark ? "#27272a" : "#e2e8f0";
   const axisColor = isDark ? "#a1a1aa" : "#64748b";
@@ -97,12 +118,24 @@ export default function ExecutiveReportPage() {
             </h2>
             <p className="mt-0.5 text-[12px] text-ink-muted">
               Satpathy Solutions · eu-central-1 · Blended ops rate{" "}
-              {formatCurrency(BLENDED_HOURLY_RATE_USD)}/hr
+              {formatCurrency(metrics.hourlyRate)}/hr
             </p>
           </div>
         </div>
         <div className="flex items-center gap-2">
           <StatusBadge label="SLA 99.9%" tone="emerald" mono />
+          <StatusBadge
+            label={
+              isPureLive
+                ? "LIVE TELEMETRY"
+                : roiSource === "live"
+                  ? "LIVE + LOCAL SIM"
+                  : "DEMO BASELINE"
+            }
+            tone={isPureLive ? "emerald" : "amber"}
+            mono
+            dot={false}
+          />
           <StatusBadge label="AUDIT CLEAN" tone="slate" mono dot={false} />
         </div>
       </div>
@@ -163,7 +196,9 @@ export default function ExecutiveReportPage() {
               30-Day Gateway Activity Breakdown
             </h3>
             <p className="text-[11.5px] text-ink-muted">
-              Governed reads, dual-control HITL writes, and blocked policy attempts.
+              {roiSource === "live"
+                ? "Illustrative daily trend (monthly KPI totals above are live from gateway telemetry)."
+                : "Sample demo baseline (gateway ROI report has not yet loaded)."}
             </p>
           </div>
           <StatusBadge
@@ -288,7 +323,7 @@ export default function ExecutiveReportPage() {
               </span>{" "}
               of analyst and finance-controller effort at a blended rate of{" "}
               <span className="font-mono font-medium text-ink tabular-nums">
-                {formatCurrency(BLENDED_HOURLY_RATE_USD)}/hr
+                {formatCurrency(metrics.hourlyRate)}/hr
               </span>
               .
             </p>
