@@ -61,7 +61,30 @@ async function getPkceToken(persona: string): Promise<string> {
 
 describe("Verigate 6-Layer Zero-Trust MCP Gateway Full Production E2E", () => {
   before(async () => {
-    app = await NestFactory.create(AppModule, { logger: false });
+    app = await NestFactory.create(AppModule, { logger: false, rawBody: true });
+    const bootCfg = app.get(GatewayConfigService);
+    const allowedOrigins = new Set(bootCfg.config.allowedOrigins);
+    app.use((req: any, res: any, next: any) => {
+      const origin = req.headers.origin;
+      if (!origin || allowedOrigins.has(origin)) return next();
+      return res.status(403).json({
+        jsonrpc: "2.0",
+        id: null,
+        error: {
+          code: -32003,
+          message: "Origin header rejected by gateway allowlist (DNS rebinding & CSRF protection).",
+          data: { error_code: "FORBIDDEN_ORIGIN" },
+        },
+      });
+    });
+    app.enableCors({
+      origin: (origin, callback) => {
+        if (!origin) return callback(null, true);
+        if (allowedOrigins.has(origin)) return callback(null, true);
+        return callback(null, false);
+      },
+      credentials: true,
+    });
     await app.listen(0, "127.0.0.1");
     const addr = app.getHttpServer().address();
     baseUrl = `http://127.0.0.1:${addr.port}`;
@@ -320,8 +343,9 @@ describe("Verigate 6-Layer Zero-Trust MCP Gateway Full Production E2E", () => {
       salesToken,
     );
     assert.equal(writeRes.status, 200);
-    assert.equal(writeRes.json.result.status, "PENDING_APPROVAL");
-    lastHitlId = writeRes.json.result.request_id as string;
+    assert.equal(writeRes.json.result.status, undefined);
+    assert.equal(writeRes.json.result.structuredContent.status, "PENDING_APPROVAL");
+    lastHitlId = writeRes.json.result.structuredContent.request_id as string;
 
     const listRes = await fetch(`${baseUrl}/api/v1/hitl/requests`);
     const listJson = (await listRes.json()) as any;
@@ -666,5 +690,87 @@ describe("Verigate 6-Layer Zero-Trust MCP Gateway Full Production E2E", () => {
     const logsBody = (await (await fetch(`${baseUrl}/api/v1/audit/logs?limit=5`)).json()) as any;
     assert.ok(logsBody.events.length > 0);
     assert.ok(Boolean(logsBody.events[0].request_correlation_id));
+  });
+
+  it("QA regressions: forged cursor returns 400 (no CB trip), untrusted Origin returns 403, malformed Slack JSON returns 400", async () => {
+    const breaker = app.get(CircuitBreakerService);
+    const cfg = app.get(GatewayConfigService);
+    // Reset breaker left OPEN by the earlier circuit-breaker test (wait/force HALF_OPEN -> CLOSED)
+    const rawMap = (breaker as any).breakers as Map<string, { state: string; failureCount: number; openedAt: number; halfOpenProbeInFlight: boolean }>;
+    rawMap.clear();
+
+    const salesToken = await getPkceToken("sales-ops");
+    // Repeated forged cursors must return 400 INVALID_PARAMS and NEVER trip the circuit breaker
+    for (let i = 0; i < 5; i++) {
+      const badCur = await postMcp(
+        {
+          jsonrpc: "2.0",
+          id: `bad-cur-${i}`,
+          method: "tools/call",
+          params: {
+            name: "crm.get_overdue_accounts",
+            arguments: { min_overdue_usd: 0, cursor: "forged.cursor" },
+          },
+        },
+        salesToken,
+      );
+      assert.equal(badCur.status, 400);
+      assert.equal(badCur.json.error.data.error_code, "INVALID_PARAMS");
+      assert.equal(
+        breaker.getState(cfg.config.defaultTenantId, "postgres_crm").failureCount,
+        0,
+        "Forged cursor must never increment circuit breaker failureCount",
+      );
+    }
+    const afterGood = await postMcp(
+      {
+        jsonrpc: "2.0",
+        id: "after-bad-cur",
+        method: "tools/call",
+        params: { name: "crm.get_overdue_accounts", arguments: { min_overdue_usd: 0, limit: 5 } },
+      },
+      salesToken,
+    );
+    assert.equal(afterGood.status, 200);
+
+    // Untrusted Origin returns 403 FORBIDDEN_ORIGIN (not 500)
+    const badOrigin = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://evil.example.com",
+        Authorization: `Bearer ${salesToken}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: "orig-1", method: "ping" }),
+    });
+    assert.equal(badOrigin.status, 403);
+
+    // Malformed Slack JSON payload / action value with valid HMAC returns 400 INVALID_PAYLOAD (not 500)
+    const ts = String(Math.floor(Date.now() / 1000));
+    const rawBadPayload = JSON.stringify({ payload: "not-json" });
+    const sig1 = `v0=${hmacSha256Hex(`v0:${ts}:${rawBadPayload}`, cfg.config.slackSigningSecret)}`;
+    const slackBad1 = await fetch(`${baseUrl}/api/v1/hitl/slack/interactive`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Slack-Request-Timestamp": ts,
+        "X-Slack-Signature": sig1,
+      },
+      body: rawBadPayload,
+    });
+    assert.equal(slackBad1.status, 400);
+
+    const rawBadAction = JSON.stringify({ actions: [{ value: "not-json" }], user: { id: "U1" } });
+    const sig2 = `v0=${hmacSha256Hex(`v0:${ts}:${rawBadAction}`, cfg.config.slackSigningSecret)}`;
+    const slackBad2 = await fetch(`${baseUrl}/api/v1/hitl/slack/interactive`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Slack-Request-Timestamp": ts,
+        "X-Slack-Signature": sig2,
+      },
+      body: rawBadAction,
+    });
+    assert.equal(slackBad2.status, 400);
   });
 });

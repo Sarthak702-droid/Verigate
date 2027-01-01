@@ -228,7 +228,7 @@ export default function ApprovalsPage() {
                       </div>
                       <div>
                         <dt className="text-ink-subtle">Requested</dt>
-                        <dd className="mt-0.5 font-mono text-ink-muted tabular-nums">
+                        <dd className="mt-0.5 font-mono text-ink-muted tabular-nums" suppressHydrationWarning>
                           {formatRelativeTime(r.created_at)}
                         </dd>
                       </div>

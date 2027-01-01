@@ -42,13 +42,13 @@ jobs:
         run: pnpm --filter @verigate/audit-ui build
 
       - name: Validate Docker Compose config
-        run: docker compose -f infra/docker/docker-compose.yml config --quiet
+        run: docker compose --env-file .env.example -f infra/docker/docker-compose.yml config --quiet
 
       - name: Build Gateway container image
         run: docker build -f infra/docker/Dockerfile.gateway -t verigate-mcp-gateway:${{ github.sha }} .
 
       - name: Run Trivy CVE vulnerability scan (fail on CRITICAL/HIGH)
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: verigate-mcp-gateway:${{ github.sha }}
           severity: CRITICAL,HIGH

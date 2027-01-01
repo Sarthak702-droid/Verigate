@@ -17,10 +17,12 @@ import {
   type HitlRow,
   type InvoiceRow,
   type Persona,
+  type RoiReport,
   type ToolRow,
 } from "@/lib/api";
 import {
   BASELINE_MONTHLY_ROI,
+  BLENDED_HOURLY_RATE_USD,
   SEEDED_ACCOUNTS,
   SEEDED_AUDIT_EVENTS,
   SEEDED_HITL_REQUESTS,
@@ -65,6 +67,8 @@ interface ConsoleContextValue {
   pendingHitlCount: number;
   tamperedToolsCount: number;
   baselineRoi: typeof BASELINE_MONTHLY_ROI;
+  roiSource: "demo" | "live";
+  roiHourlyRate: number;
 }
 
 const ConsoleContext = createContext<ConsoleContextValue | null>(null);
@@ -85,6 +89,9 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
   const [tools, setTools] = useState<ToolRow[]>(SEEDED_TOOLS);
   const [accounts, setAccounts] = useState<AccountRow[]>(SEEDED_ACCOUNTS);
   const [invoices, setInvoices] = useState<InvoiceRow[]>(SEEDED_INVOICES);
+  const [baselineRoi, setBaselineRoi] = useState<RoiReport>(BASELINE_MONTHLY_ROI);
+  const [roiSource, setRoiSource] = useState<"demo" | "live">("demo");
+  const [roiHourlyRate, setRoiHourlyRate] = useState<number>(BLENDED_HOURLY_RATE_USD);
   const [commandOpen, setCommandOpen] = useState(false);
   const [sessionDelta, setSessionDelta] = useState({
     extraCalls: 0,
@@ -99,6 +106,10 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
   );
   const localResolvedIdsRef = useRef<Set<string>>(new Set());
   const localTamperOverridesRef = useRef<Map<string, boolean>>(new Map());
+  const refreshSeqRef = useRef(0);
+  const batchCommittedSeqRef = useRef(0);
+  const roiCommittedSeqRef = useRef(0);
+  const gatewayOnlineRef = useRef(false);
 
   // Sync theme from localStorage (defaults to dark mode)
   useEffect(() => {
@@ -163,12 +174,14 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
         if (prev.some((e) => e.event_id === event.event_id)) return prev;
         return [event, ...prev];
       });
-      setSessionDelta((prev) => ({
-        ...prev,
-        extraCalls: prev.extraCalls + 1,
-        extraBlocked: prev.extraBlocked + (event.allow_deny === "DENY" ? 1 : 0),
-        extraPii: prev.extraPii + (event.pii_redacted_count || 0),
-      }));
+      if (!gatewayOnlineRef.current) {
+        setSessionDelta((prev) => ({
+          ...prev,
+          extraCalls: prev.extraCalls + 1,
+          extraBlocked: prev.extraBlocked + (event.allow_deny === "DENY" ? 1 : 0),
+          extraPii: prev.extraPii + (event.pii_redacted_count || 0),
+        }));
+      }
     },
     [markEventNew],
   );
@@ -199,11 +212,13 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
             : r,
         ),
       );
-      setSessionDelta((prev) => ({
-        ...prev,
-        extraApproved: prev.extraApproved + (decision === "APPROVED" ? 1 : 0),
-        extraRejected: prev.extraRejected + (decision === "REJECTED" ? 1 : 0),
-      }));
+      if (!gatewayOnlineRef.current) {
+        setSessionDelta((prev) => ({
+          ...prev,
+          extraApproved: prev.extraApproved + (decision === "APPROVED" ? 1 : 0),
+          extraRejected: prev.extraRejected + (decision === "REJECTED" ? 1 : 0),
+        }));
+      }
       if (target) {
         pushAuditEvent({
           event_id: `evt_hitl_${Date.now().toString(36).toUpperCase()}`,
@@ -279,15 +294,41 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
   );
 
   const refreshAll = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     try {
       const healthRes = await apiFetch<HealthData>("/health/ready");
+      if (seq < batchCommittedSeqRef.current) return;
       if (!healthRes.ok) {
+        gatewayOnlineRef.current = false;
         setGatewayOnline(false);
         return;
       }
+      gatewayOnlineRef.current = true;
       setGatewayOnline(true);
       setStorageMode(healthRes.data.storage_mode || "postgres");
       setLastSyncedAt(new Date().toISOString());
+
+      // Fetch ROI independently so a slow/hung report never blocks audit or HITL refreshes
+      void apiFetch<RoiReport>("/api/v1/reports/monthly-roi")
+        .then((roiRes) => {
+          if (seq < roiCommittedSeqRef.current) return;
+          if (roiRes.ok && typeof roiRes.data.total_tool_calls === "number") {
+            roiCommittedSeqRef.current = seq;
+            setBaselineRoi(roiRes.data);
+            setRoiSource("live");
+            setRoiHourlyRate(65);
+            setSessionDelta({
+              extraCalls: 0,
+              extraBlocked: 0,
+              extraPii: 0,
+              extraApproved: 0,
+              extraRejected: 0,
+            });
+          }
+        })
+        .catch(() => {
+          // Non-fatal: keep last known ROI snapshot
+        });
 
       const [audRes, hitlRes, toolRes, crmRes, personaRes] =
         await Promise.allSettled([
@@ -300,28 +341,24 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
           apiFetch<{ personas: Persona[] }>("/oauth/personas"),
         ]);
 
+      // Discard only snapshots older than the latest already-committed batch (never starves slow valid polls)
+      if (seq < batchCommittedSeqRef.current) return;
+      batchCommittedSeqRef.current = seq;
+
       if (
         audRes.status === "fulfilled" &&
         audRes.value.ok &&
         Array.isArray(audRes.value.data.events)
       ) {
-        const live = audRes.value.data.events;
-        if (live.length > 0) {
-          setAuditEvents((prev) => {
-            const byId = new Map<string, AuditEvent>();
-            for (const ev of live) byId.set(ev.event_id, ev);
-            for (const ev of prev) {
-              if (!byId.has(ev.event_id)) byId.set(ev.event_id, ev);
-            }
-            return Array.from(byId.values()).sort(
-              (a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp),
-            );
-          });
-          for (const ev of live) {
-            if (!knownAuditIdsRef.current.has(ev.event_id)) {
-              knownAuditIdsRef.current.add(ev.event_id);
-              markEventNew(ev.event_id);
-            }
+        const live = [...audRes.value.data.events].sort(
+          (a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp),
+        );
+        // Replace seeded rows completely once live gateway responds
+        setAuditEvents(live);
+        for (const ev of live) {
+          if (!knownAuditIdsRef.current.has(ev.event_id)) {
+            knownAuditIdsRef.current.add(ev.event_id);
+            markEventNew(ev.event_id);
           }
         }
       }
@@ -331,21 +368,11 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
         hitlRes.value.ok &&
         Array.isArray(hitlRes.value.data.requests)
       ) {
-        const live = hitlRes.value.data.requests;
-        if (live.length > 0) {
-          setHitlRequests((prev) => {
-            const byId = new Map<string, HitlRow>();
-            for (const r of prev) byId.set(r.request_id, r);
-            for (const r of live) {
-              if (!localResolvedIdsRef.current.has(r.request_id)) {
-                byId.set(r.request_id, r);
-              }
-            }
-            return Array.from(byId.values()).sort(
-              (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at),
-            );
-          });
-        }
+        const live = [...hitlRes.value.data.requests].sort(
+          (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at),
+        );
+        // Replace seeded cards (#REQ-4092 etc.) with real gateway requests so every button works
+        setHitlRequests(live);
       }
 
       if (
@@ -391,6 +418,7 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
         );
       }
     } catch {
+      gatewayOnlineRef.current = false;
       setGatewayOnline(false);
     }
   }, [markEventNew]);
@@ -430,7 +458,9 @@ export function ConsoleProvider({ children }: { children: ReactNode }) {
         sessionDelta,
         pendingHitlCount,
         tamperedToolsCount,
-        baselineRoi: BASELINE_MONTHLY_ROI,
+        baselineRoi,
+        roiSource,
+        roiHourlyRate,
       }}
     >
       {children}

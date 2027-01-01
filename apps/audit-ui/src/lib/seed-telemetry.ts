@@ -170,12 +170,14 @@ export const SEEDED_TOOLS: ToolRow[] = [
   },
 ];
 
+const SEED_ANCHOR_MS = Date.parse("2027-01-01T09:00:00.000Z");
+
 function minsAgo(minutes: number): string {
-  return new Date(Date.now() - minutes * 60_000).toISOString();
+  return new Date(SEED_ANCHOR_MS - minutes * 60_000).toISOString();
 }
 
 function minsAhead(minutes: number): string {
-  return new Date(Date.now() + minutes * 60_000).toISOString();
+  return new Date(SEED_ANCHOR_MS + minutes * 60_000).toISOString();
 }
 
 export const SEEDED_AUDIT_EVENTS: AuditEvent[] = [
@@ -900,7 +902,7 @@ export const CONNECTED_SYSTEMS: ConnectedSystemStatus[] = [
 ];
 
 export const BASELINE_MONTHLY_ROI: RoiReport = {
-  reporting_month: new Date().toISOString().slice(0, 7),
+  reporting_month: new Date(SEED_ANCHOR_MS).toISOString().slice(0, 7),
   total_tool_calls: 1420,
   blocked_security_events: 18,
   pii_redactions_count: 642,
@@ -912,7 +914,7 @@ export const BASELINE_MONTHLY_ROI: RoiReport = {
   p95_latency_ms: 84,
   avg_latency_ms: 38,
   token_efficiency_savings_pct: 68,
-  generated_at: new Date().toISOString(),
+  generated_at: new Date(SEED_ANCHOR_MS).toISOString(),
 };
 
 export interface DailyChartPoint {
@@ -922,7 +924,7 @@ export interface DailyChartPoint {
   blocked: number;
 }
 
-export function buildThirtyDaySeries(): DailyChartPoint[] {
+export function buildThirtyDaySeries(anchorIso?: string): DailyChartPoint[] {
   const pattern = [
     [38, 1, 0],
     [42, 0, 1],
@@ -955,13 +957,15 @@ export function buildThirtyDaySeries(): DailyChartPoint[] {
     [61, 2, 1],
     [58, 1, 0],
   ];
-  const today = new Date();
+  const parsedAnchor = anchorIso ? Date.parse(anchorIso) : NaN;
+  const today = new Date(Number.isFinite(parsedAnchor) ? parsedAnchor : SEED_ANCHOR_MS);
   return pattern.map(([reads, writes, blocked], idx) => {
     const d = new Date(today);
-    d.setDate(today.getDate() - (pattern.length - 1 - idx));
+    d.setUTCDate(today.getUTCDate() - (pattern.length - 1 - idx));
     const label = d.toLocaleDateString("en-US", {
       month: "short",
       day: "numeric",
+      timeZone: "UTC",
     });
     return { date: label, reads, writes, blocked };
   });
@@ -999,48 +1003,52 @@ export const PRELOADED_PLAYGROUND_TRACE = {
       content: [
         {
           type: "text",
-          data: {
+          text: JSON.stringify({
+            accounts: [
+              {
+                account_id: "ACC-9921",
+                account_name: "Apex Global Tech",
+                region: "US",
+                deal_stage: "AT_RISK",
+                overdue_usd: 41200,
+                tax_id: "[REDACTED_PII]",
+                salary_notes: "[REDACTED_PII]",
+                last_email_snippet:
+                  "<data-a29c1210a2e4>Confirming SLA variance credit for PO-2026-4410.</data-a29c1210a2e4>",
+              },
+              {
+                account_id: "ACC-8812",
+                account_name: "BlueStone Logistics",
+                region: "DE",
+                deal_stage: "NEGOTIATION",
+                overdue_usd: 31450.5,
+                tax_id: "[REDACTED_PII]",
+                salary_notes: "[REDACTED_PII]",
+                last_email_snippet:
+                  "<data-70e41ee4fb10>Procurement reviewing MSA renewal terms.</data-70e41ee4fb10>",
+              },
+            ],
             pagination: {
               requested_limit: 100,
               applied_limit: 25,
               clamped: true,
-              next_cursor: "eyJvZmZzZXQiOjI1fQ",
+              next_cursor: "eyJvZmZzZXQiOjI1fQ.offline",
             },
-            policy: "crm_read_v1.0",
-            pii_redacted_count: 14,
-            records: [
-              {
-                account_id: "ACC-8821",
-                account_name: "Acme Corp",
-                region: "US",
-                deal_stage: "CLOSED_WON",
-                overdue_usd: 31450.5,
-                ssn_tax_id: "[REDACTED_PII:TAX_ID]",
-                salary_notes: "[REDACTED_PII:COMPENSATION]",
-                last_email_snippet:
-                  "<data untrusted=\"true\">Confirming SLA variance credit for PO-2026-4410.</data>",
-              },
-              {
-                account_id: "ACC-1042",
-                account_name: "Meridian Freight Systems",
-                region: "US",
-                deal_stage: "AT_RISK",
-                overdue_usd: 68240.0,
-                ssn_tax_id: "[REDACTED_PII:TAX_ID]",
-                salary_notes: "[REDACTED_PII:COMPENSATION]",
-                last_email_snippet:
-                  "<data untrusted=\"true\">Procurement reviewing MSA renewal terms.</data>",
-              },
-            ],
-          },
+          }),
         },
       ],
+      _meta: {
+        execution_outcome: "SUCCESS",
+        pii_redacted_count: 4,
+        policy_id_version: "crm_read_v1.0",
+        pagination_summary: "Clamped 100 -> 25 rows",
+      },
     },
   },
 };
 
 function formatStaticTime(mins: number): string {
-  return new Date(Date.now() - mins * 60_000).toISOString().slice(11, 19) + "Z";
+  return new Date(SEED_ANCHOR_MS - mins * 60_000).toISOString().slice(11, 19) + "Z";
 }
 
 export const PLATFORM_MONTHLY_COST_USD = 3500;

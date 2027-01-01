@@ -1,6 +1,9 @@
 packages:
   - "packages/*"
   - "apps/*"
+overrides:
+  body-parser: "1.20.9"
+  multer: "2.5.0"
 allowBuilds:
   "@nestjs/core": set this to true or false
   sharp: set this to true or false
