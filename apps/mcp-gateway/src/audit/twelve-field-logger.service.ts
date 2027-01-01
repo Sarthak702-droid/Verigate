@@ -22,6 +22,11 @@ export class TwelveFieldLoggerService implements OnModuleInit, OnModuleDestroy {
   private flushTimer: NodeJS.Timeout | null = null;
   private flushing = false;
   private prevEventHash = "0".repeat(64);
+  private droppedCount = 0;
+
+  getDroppedCount(): number {
+    return this.droppedCount;
+  }
 
   constructor(
     private readonly cfg: GatewayConfigService,
@@ -57,6 +62,7 @@ export class TwelveFieldLoggerService implements OnModuleInit, OnModuleDestroy {
   }): Promise<AuditEvent12Field> {
     const event: AuditEvent12Field = {
       event_id: randomUUID(),
+      request_correlation_id: input.delegation_chain.request_id,
       tenant_id: this.cfg.config.defaultTenantId,
       timestamp: new Date().toISOString(),
       agent_client_id: input.agent_client_id,
@@ -81,6 +87,8 @@ export class TwelveFieldLoggerService implements OnModuleInit, OnModuleDestroy {
     } else {
       if (this.ringBuffer.length >= this.maxBuffer) {
         this.ringBuffer.shift();
+        this.droppedCount += 1;
+        this.logger.error(`Audit ring buffer overflow — total dropped events: ${this.droppedCount}`);
       }
       this.ringBuffer.push(event);
       void this.flush();
@@ -129,7 +137,7 @@ export class TwelveFieldLoggerService implements OnModuleInit, OnModuleDestroy {
         tenant_id: event.tenant_id,
         tenant_tz: "UTC",
         timestamp: event.timestamp.replace("T", " ").replace("Z", ""),
-        request_correlation_id: event.event_id,
+        request_correlation_id: event.request_correlation_id && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(event.request_correlation_id) ? event.request_correlation_id : event.event_id,
         agent_client_id: event.agent_client_id,
         principal_token: principalToken,
         delegation_chain: JSON.stringify(event.delegation_chain),

@@ -44,7 +44,7 @@ const SCENARIOS = [
       method: "tools/call",
       params: {
         name: "crm.get_overdue_accounts",
-        arguments: { min_overdue_usd: 25000, include_tax_id: true, limit: 100 },
+        arguments: { min_overdue_usd: 25000,  limit: 100 },
       },
     },
   },

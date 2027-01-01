@@ -17,6 +17,7 @@ import { PaginationClamperService } from "../src/policy/pagination-clamper.servi
 import { escapeCsvCell } from "../src/audit/siem-exporter.service";
 import { RbacPolicyService } from "../src/auth/rbac-policy.service";
 import { ToolPinVerifierService } from "../src/policy/tool-pin-verifier.service";
+import { InputValidatorService } from "../src/policy/input-validator.service";
 
 let app: INestApplication;
 let baseUrl: string;
@@ -231,7 +232,7 @@ describe("Verigate 6-Layer Zero-Trust MCP Gateway Full Production E2E", () => {
         method: "tools/call",
         params: {
           name: "crm.get_overdue_accounts",
-          arguments: { min_overdue_usd: 0, include_tax_id: true, limit: 100 },
+          arguments: { min_overdue_usd: 0,  limit: 100 },
         },
       },
       salesToken,
@@ -632,5 +633,38 @@ describe("Verigate 6-Layer Zero-Trust MCP Gateway Full Production E2E", () => {
     } finally {
       pins.setSimulatedTamper("crm.get_overdue_accounts", false);
     }
+  });
+
+  it("rejects removed include_tax_id toggle & prototype-pollution keys and exposes audit_dropped_count", async () => {
+    const validator = app.get(InputValidatorService);
+    const polluted = JSON.parse('{"min_overdue_usd":0,"__proto__":{"isAdmin":true}}');
+    const vRes = validator.validate("crm.get_overdue_accounts", polluted);
+    assert.equal(vRes.valid, false);
+    assert.ok(vRes.errors.some((e) => e.includes("prototype-pollution")));
+
+    const salesToken = await getPkceToken("sales-ops");
+    const taxIdAttempt = await postMcp(
+      {
+        jsonrpc: "2.0",
+        id: "tax-toggle-1",
+        method: "tools/call",
+        params: {
+          name: "crm.get_overdue_accounts",
+          arguments: { min_overdue_usd: 0, include_tax_id: true },
+        },
+      },
+      salesToken,
+    );
+    assert.equal(taxIdAttempt.status, 400);
+
+    const readyBody = (await (await fetch(`${baseUrl}/health/ready`)).json()) as any;
+    assert.equal(typeof readyBody.audit_dropped_count, "number");
+
+    const metricsText = await (await fetch(`${baseUrl}/metrics`)).text();
+    assert.ok(metricsText.includes("verigate_audit_dropped_total"));
+
+    const logsBody = (await (await fetch(`${baseUrl}/api/v1/audit/logs?limit=5`)).json()) as any;
+    assert.ok(logsBody.events.length > 0);
+    assert.ok(Boolean(logsBody.events[0].request_correlation_id));
   });
 });

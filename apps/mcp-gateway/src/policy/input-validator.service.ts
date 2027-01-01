@@ -3,10 +3,31 @@ import Ajv, { type ValidateFunction } from "ajv";
 import addFormats from "ajv-formats";
 import { ToolPinVerifierService } from "./tool-pin-verifier.service";
 
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function findPrototypePollutionKey(value: unknown, path = ""): string | null {
+  if (!value || typeof value !== "object") return null;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      const hit = findPrototypePollutionKey(value[i], `${path}[${i}]`);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  for (const key of Object.keys(value as Record<string, unknown>)) {
+    if (FORBIDDEN_KEYS.has(key)) {
+      return `${path}/${key}`;
+    }
+    const hit = findPrototypePollutionKey((value as Record<string, unknown>)[key], `${path}/${key}`);
+    if (hit) return hit;
+  }
+  return null;
+}
+
 /**
  * Strict Runtime JSON-Schema Input Validator (Ajv + ajv-formats).
- * Rejects malformed payloads, wrong types, out-of-range numbers, and
- * unexpected properties (additionalProperties: false) BEFORE execution.
+ * Rejects prototype-pollution keys, malformed payloads, wrong types, out-of-range numbers,
+ * and unexpected properties (additionalProperties: false) BEFORE execution.
  */
 @Injectable()
 export class InputValidatorService implements OnModuleInit {
@@ -37,6 +58,13 @@ export class InputValidatorService implements OnModuleInit {
     valid: boolean;
     errors: string[];
   } {
+    const pollutedPath = findPrototypePollutionKey(args);
+    if (pollutedPath) {
+      return {
+        valid: false,
+        errors: [`${pollutedPath} forbidden prototype-pollution property`],
+      };
+    }
     const fn = this.validators.get(toolName);
     if (!fn) return { valid: true, errors: [] };
     const ok = Boolean(fn(args));

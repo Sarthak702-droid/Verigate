@@ -5,6 +5,7 @@ import { StateStoreService } from "../storage/state-store.service";
 import { ToolPinVerifierService } from "../policy/tool-pin-verifier.service";
 import { SiemWorkerService } from "../audit/siem-worker.service";
 import { JwksVerifierService } from "../auth/jwks-verifier.service";
+import { TwelveFieldLoggerService } from "../audit/twelve-field-logger.service";
 
 @Controller("health")
 export class HealthController {
@@ -14,6 +15,7 @@ export class HealthController {
     private readonly toolPins: ToolPinVerifierService,
     private readonly siemWorker: SiemWorkerService,
     private readonly jwks: JwksVerifierService,
+    private readonly auditLogger: TwelveFieldLoggerService,
   ) {}
 
   @Get("live")
@@ -48,6 +50,7 @@ export class HealthController {
       pinned_tools_count: tools.length,
       tampered_tools_count: tamperedCount,
       audit_log_count: this.store.auditLogs.length,
+      audit_dropped_count: this.auditLogger.getDroppedCount(),
       pending_hitl_count: this.store.listHitlRequests("PENDING").length,
       timestamp: new Date().toISOString(),
     };
