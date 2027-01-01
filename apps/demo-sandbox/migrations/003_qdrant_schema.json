@@ -1,17 +1,54 @@
 {
   "collection_name": "client_sop_rag",
+  "_comment": "Hardened per Audit Issue #5: local zero-egress BGE-M3 1024-dim embeddings + strict is_tenant HNSW isolation + document lifecycle fields.",
+  "embedding_runtime": {
+    "mode": "local_vpc_zero_egress",
+    "model": "BAAI/bge-m3",
+    "provider": "tei_onnx_sidecar",
+    "dimensions": 1024,
+    "egress_allowed": false
+  },
   "vectors": {
-    "size": 1536,
+    "size": 1024,
     "distance": "Cosine",
     "on_disk": true
+  },
+  "hnsw_config": {
+    "payload_m": 16,
+    "m": 0
   },
   "optimizers_config": {
     "default_segment_number": 4
   },
   "payload_schema": {
-    "tenant_id": { "type": "keyword", "index": true },
-    "allowed_idp_groups": { "type": "keyword", "index": true },
-    "document_source": { "type": "keyword", "index": true },
-    "classification": { "type": "keyword", "index": true }
+    "tenant_id": {
+      "type": "keyword",
+      "is_tenant": true,
+      "index": true
+    },
+    "document_id": {
+      "type": "keyword",
+      "index": true
+    },
+    "allowed_idp_groups": {
+      "type": "keyword",
+      "index": true
+    },
+    "document_source": {
+      "type": "keyword",
+      "index": true
+    },
+    "classification": {
+      "type": "keyword",
+      "index": true
+    },
+    "embedding_model_version": {
+      "type": "keyword",
+      "index": true
+    },
+    "updated_at": {
+      "type": "datetime",
+      "index": true
+    }
   }
 }

@@ -1,5 +1,5 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from "@nestjs/common";
-import { randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import type {
   AllowDeny,
   AuditEvent12Field,
@@ -21,6 +21,7 @@ export class TwelveFieldLoggerService implements OnModuleInit, OnModuleDestroy {
   private readonly ringBuffer: AuditEvent12Field[] = [];
   private flushTimer: NodeJS.Timeout | null = null;
   private flushing = false;
+  private prevEventHash = "0".repeat(64);
 
   constructor(
     private readonly cfg: GatewayConfigService,
@@ -113,23 +114,39 @@ export class TwelveFieldLoggerService implements OnModuleInit, OnModuleDestroy {
 
   private async pushToClickHouse(event: AuditEvent12Field): Promise<void> {
     try {
+      const principalToken = createHmac("sha256", this.cfg.config.hitlHmacSecret)
+        .update(`${event.tenant_id}:${event.human_principal}`)
+        .digest("hex");
+      const prevHash = this.prevEventHash;
+      const eventHash = createHash("sha256")
+        .update(`${prevHash}:${event.event_id}:${event.timestamp}:${event.tool_name}:${event.sanitized_param_hash}:${event.allow_deny}:${event.execution_outcome}`)
+        .digest("hex");
+      this.prevEventHash = eventHash;
+
       const row = {
         event_id: event.event_id,
+        ingest_version: 1,
         tenant_id: event.tenant_id,
+        tenant_tz: "UTC",
         timestamp: event.timestamp.replace("T", " ").replace("Z", ""),
+        request_correlation_id: event.event_id,
         agent_client_id: event.agent_client_id,
-        human_principal: event.human_principal,
+        principal_token: principalToken,
         delegation_chain: JSON.stringify(event.delegation_chain),
         tool_name: event.tool_name,
         sanitized_param_hash: event.sanitized_param_hash,
-        resource_id: event.resource_id || "",
+        target_resource_id: event.resource_id || "",
         normalized_action: event.normalized_action,
         policy_id_version: event.policy_id_version,
-        allow_deny: event.allow_deny,
+        decision_state: event.allow_deny,
         decision_reason: event.decision_reason || "",
         execution_outcome: event.execution_outcome,
-        latency_ms: event.latency_ms,
+        records_impacted_count: event.records_impacted_count ?? 0,
         pii_redacted_count: event.pii_redacted_count,
+        gateway_latency_ms: event.latency_ms,
+        downstream_latency_ms: 0,
+        prev_event_hash: prevHash,
+        event_hash: eventHash,
       };
       const sql = `INSERT INTO ${this.cfg.config.clickhouseDatabase}.audit_logs_12field_ch FORMAT JSONEachRow\n${JSON.stringify(row)}`;
       const headers: Record<string, string> = {
