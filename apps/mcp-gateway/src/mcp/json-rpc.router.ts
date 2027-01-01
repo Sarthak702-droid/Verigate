@@ -1,4 +1,4 @@
-import { Injectable } from "@nestjs/common";
+import { Injectable, ServiceUnavailableException } from "@nestjs/common";
 import {
   canonicalizeJson,
   MCP_ERROR_CODES,
@@ -287,10 +287,48 @@ export class JsonRpcRouterService {
 
     // Pipeline 4: HITL_WRITE Mandatory Interception
     if (tool.access_mode === "HITL_WRITE") {
-      const sanitizedArgsRes = await this.redactor.redactObject(
-        rawArgs,
-        new Set(["ssn_tax_id", "tax_id", "salary_notes"]),
-      );
+      const hitlPiiFields = new Set([
+        ...tool.pii_fields,
+        "ssn_tax_id",
+        "tax_id",
+        "salary_notes",
+        "bank_iban",
+      ]);
+      let sanitizedArgsRes: { sanitized: Record<string, unknown>; redactedCount: number };
+      try {
+        sanitizedArgsRes = await this.redactor.redactObject(rawArgs, hitlPiiFields);
+      } catch (err) {
+        if (err instanceof ServiceUnavailableException) {
+          await this.audit.log({
+            agent_client_id: principal.client_id,
+            human_principal: principal.email,
+            delegation_chain: delegation,
+            tool_name: toolName,
+            sanitized_param_hash: paramHash,
+            resource_id: null,
+            normalized_action: "DENY",
+            policy_id_version: rbacDecision.policyVersion,
+            allow_deny: "DENY",
+            decision_reason: err.message,
+            execution_outcome: "BLOCKED_PII",
+            latency_ms: Date.now() - startMs,
+          });
+          return {
+            httpStatus: 503,
+            body: {
+              jsonrpc: "2.0",
+              id: rpc.id ?? null,
+              error: {
+                code: -32005,
+                message: err.message,
+                data: { error_code: "PII_SCRUBBER_UNAVAILABLE" },
+              },
+            },
+          };
+        }
+        throw err;
+      }
+
       const proposed = await this.hitl.proposeWrite({
         principal,
         tool,
@@ -448,7 +486,7 @@ export class JsonRpcRouterService {
           scrubbed.redactedCount > 0 ? ` Scrubbed ${scrubbed.redactedCount} PII tokens.` : ""
         }${
           wrapped.injectionWarnings > 0
-            ? ` Contained ${wrapped.injectionWarnings} prompt-injection attempt(s) inside <data> tags.`
+            ? ` Contained ${wrapped.injectionWarnings} prompt-injection attempt(s) inside nonce-tagged <data> boundaries.`
             : ""
         }`,
         execution_outcome: "SUCCESS",
@@ -479,6 +517,34 @@ export class JsonRpcRouterService {
         },
       };
     } catch (err) {
+      if (err instanceof ServiceUnavailableException) {
+        await this.audit.log({
+          agent_client_id: principal.client_id,
+          human_principal: principal.email,
+          delegation_chain: delegation,
+          tool_name: toolName,
+          sanitized_param_hash: paramHash,
+          resource_id: null,
+          normalized_action: "DENY",
+          policy_id_version: rbacDecision.policyVersion,
+          allow_deny: "DENY",
+          decision_reason: err.message,
+          execution_outcome: "BLOCKED_PII",
+          latency_ms: Date.now() - startMs,
+        });
+        return {
+          httpStatus: 503,
+          body: {
+            jsonrpc: "2.0",
+            id: rpc.id ?? null,
+            error: {
+              code: -32005,
+              message: err.message,
+              data: { error_code: "PII_SCRUBBER_UNAVAILABLE" },
+            },
+          },
+        };
+      }
       this.breaker.recordFailure(this.cfg.config.defaultTenantId, tool.downstream_system);
       const msg = err instanceof Error ? err.message : "Downstream read error";
       await this.audit.log({
