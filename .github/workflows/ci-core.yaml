@@ -42,6 +42,17 @@ jobs:
         run: pnpm --filter @verigate/audit-ui build
 
       - name: Validate Docker Compose config
+        env:
+          HITL_HMAC_SECRET: ci-placeholder
+          HITL_PAYLOAD_ENC_KEY: ci-placeholder
+          INTERNAL_BRIDGE_SECRET: ci-placeholder
+          N8N_DB_PASSWORD: ci-placeholder
+          N8N_ENCRYPTION_KEY: ci-placeholder
+          N8N_RUNNERS_AUTH_TOKEN: ci-placeholder
+          N8N_VALKEY_PASSWORD: ci-placeholder
+          OAUTH_JWT_PRIVATE_KEY_PEM: ci-placeholder
+          SLACK_SIGNING_SECRET: ci-placeholder
+          TOOL_PIN_HMAC_SECRET: ci-placeholder
         run: docker compose -f infra/docker/docker-compose.yml config --quiet
 
       - name: Build Gateway container image
