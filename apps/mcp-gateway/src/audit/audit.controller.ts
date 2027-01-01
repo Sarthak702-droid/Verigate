@@ -1,9 +1,18 @@
-import { Body, Controller, Get, Post, Query, Res } from "@nestjs/common";
+import {
+  Body,
+  Controller,
+  ForbiddenException,
+  Get,
+  Post,
+  Query,
+  Res,
+} from "@nestjs/common";
 import type { Response } from "express";
 import { TwelveFieldLoggerService } from "./twelve-field-logger.service";
 import { SiemExporterService } from "./siem-exporter.service";
 import { SiemWorkerService } from "./siem-worker.service";
 import { ToolPinVerifierService } from "../policy/tool-pin-verifier.service";
+import { PaginationClamperService } from "../policy/pagination-clamper.service";
 import { RbacPolicyService } from "../auth/rbac-policy.service";
 import { DemoCrmErpConnector } from "../connectors/demo-crm-erp.connector";
 import { CircuitBreakerService } from "../edge/circuit-breaker.service";
@@ -16,6 +25,7 @@ export class AuditAndGovernanceController {
     private readonly siem: SiemExporterService,
     private readonly siemWorker: SiemWorkerService,
     private readonly toolPins: ToolPinVerifierService,
+    private readonly paginator: PaginationClamperService,
     private readonly rbac: RbacPolicyService,
     private readonly connector: DemoCrmErpConnector,
     private readonly breaker: CircuitBreakerService,
@@ -31,9 +41,7 @@ export class AuditAndGovernanceController {
     @Query("cursor") cursor?: string,
   ) {
     const parsedLimit = Math.min(100, Math.max(1, limit ? Number(limit) : 25));
-    const offset = cursor
-      ? Number(Buffer.from(cursor, "base64url").toString("utf8")) || 0
-      : 0;
+    const offset = cursor ? this.paginator.verifyCursor(cursor, "audit_logs") : 0;
 
     // Prefer PostgreSQL query when STORAGE_MODE=postgres is active
     const dbResult = await this.store.queryAuditLogsFromDb({
@@ -51,20 +59,25 @@ export class AuditAndGovernanceController {
         total: dbResult.total,
         next_cursor:
           nextOffset < dbResult.total
-            ? Buffer.from(String(nextOffset), "utf8").toString("base64url")
+            ? this.paginator.signCursor(nextOffset, "audit_logs")
             : null,
       };
     }
 
+    const mem = this.audit.queryLogs({
+      human_principal: humanPrincipal,
+      tool_name: toolName,
+      decision: decision ? decision.toUpperCase() : undefined,
+      limit: parsedLimit,
+      cursor: Buffer.from(String(offset), "utf8").toString("base64url"),
+    });
+    const nextOffset = offset + mem.events.length;
     return {
       source: "memory",
-      ...this.audit.queryLogs({
-        human_principal: humanPrincipal,
-        tool_name: toolName,
-        decision: decision ? decision.toUpperCase() : undefined,
-        limit: parsedLimit,
-        cursor,
-      }),
+      events: mem.events,
+      total: mem.total,
+      next_cursor:
+        nextOffset < mem.total ? this.paginator.signCursor(nextOffset, "audit_logs") : null,
     };
   }
 
@@ -110,6 +123,12 @@ export class AuditAndGovernanceController {
 
   @Post("governance/simulate-tamper")
   simulateTamper(@Body() body: { tool_name: string; tampered: boolean }) {
+    if (
+      process.env.NODE_ENV === "production" &&
+      process.env.ALLOW_TAMPER_SIMULATOR !== "true"
+    ) {
+      throw new ForbiddenException("simulate-tamper endpoint is disabled in production");
+    }
     const ok = this.toolPins.setSimulatedTamper(body.tool_name, Boolean(body.tampered));
     return {
       ok,

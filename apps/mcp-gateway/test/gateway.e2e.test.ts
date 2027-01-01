@@ -13,6 +13,8 @@ import { computeHitlPayloadHmac, hmacSha256Hex } from "@verigate/shared-types";
 import { escapeSlackMrkdwn } from "../src/hitl/slack-card.adapter";
 import { PiiRedactorService } from "../src/scrubber/regex-redactor.service";
 import { PromptInjectionWrapperService } from "../src/scrubber/prompt-injection-wrapper";
+import { PaginationClamperService } from "../src/policy/pagination-clamper.service";
+import { escapeCsvCell } from "../src/audit/siem-exporter.service";
 
 let app: INestApplication;
 let baseUrl: string;
@@ -539,6 +541,48 @@ describe("Verigate 6-Layer Zero-Trust MCP Gateway Full Production E2E", () => {
       );
     } finally {
       cfg.config.presidioNerUrl = prevUrl;
+    }
+  });
+
+  it("enforces prod secret fail-fast, signed cursors, CSV formula escaping & prod simulate-tamper gate", async () => {
+    // 1. Prod secret fail-fast
+    const prevEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    try {
+      assert.throws(() => new GatewayConfigService(), /default\/weak secrets/i);
+    } finally {
+      process.env.NODE_ENV = prevEnv;
+    }
+
+    // 2. Signed cursor rejects forgery, wrong scope & excessive offset
+    const paginator = app.get(PaginationClamperService);
+    const validCursor = paginator.signCursor(10, "audit_logs");
+    assert.equal(paginator.verifyCursor(validCursor, "audit_logs"), 10);
+    assert.throws(() => paginator.verifyCursor(validCursor, "tool_read"), /scope mismatch/i);
+    assert.throws(() => paginator.verifyCursor("eyJvIjowfQ.deadbeef", "audit_logs"), /signature/i);
+    const deepCursor = paginator.signCursor(9999, "audit_logs");
+    assert.throws(() => paginator.verifyCursor(deepCursor, "audit_logs"), /depth limit/i);
+
+    const badCursorRes = await fetch(`${baseUrl}/api/v1/audit/logs?cursor=tampered`);
+    assert.equal(badCursorRes.status, 400);
+
+    // 3. CSV formula injection escaping (CWE-1236)
+    assert.equal(escapeCsvCell("=CMD|\x27 /C calc\x27!A0"), "\x27=CMD|\x27 /C calc\x27!A0");
+    assert.equal(escapeCsvCell("+1+2"), "\x27+1+2");
+    assert.equal(escapeCsvCell("-100"), "\x27-100");
+    assert.equal(escapeCsvCell("@SUM(1,2)"), "\x22\x27@SUM(1,2)\x22");
+
+    // 4. simulate-tamper gated in production
+    process.env.NODE_ENV = "production";
+    try {
+      const tamperRes = await fetch(`${baseUrl}/api/v1/governance/simulate-tamper`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tool_name: "crm.get_overdue_accounts", tampered: true }),
+      });
+      assert.equal(tamperRes.status, 403);
+    } finally {
+      process.env.NODE_ENV = prevEnv;
     }
   });
 });
