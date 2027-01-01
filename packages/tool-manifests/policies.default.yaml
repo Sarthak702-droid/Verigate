@@ -1,0 +1,137 @@
+# Verigate — Default-Deny RBAC Policy Matrix
+# If no explicit ALLOW rule matches (tenant_id, idp_group, tool_name),
+# execution is unconditionally denied with HTTP 403 FORBIDDEN_RBAC.
+
+version: "2026.12.1"
+default_effect: "DENY"
+
+rules:
+  # Sales Ops — Scoped read on CRM/ERP + HITL-gated credit memo proposal (cannot self-approve!)
+  - policy_version: "crm_read_v1.0"
+    idp_group: "sales-ops"
+    tool_name: "crm.get_overdue_accounts"
+    effect: "ALLOW"
+    pii_redaction_rules: ["SSN", "EIN", "IBAN", "CREDIT_CARD", "SALARY_NOTES", "EMAIL", "PHONE"]
+
+  - policy_version: "crm_read_v1.0"
+    idp_group: "sales-ops"
+    tool_name: "crm.get_account_health"
+    effect: "ALLOW"
+    pii_redaction_rules: ["SSN", "EIN", "IBAN", "CREDIT_CARD", "SALARY_NOTES", "EMAIL", "PHONE"]
+
+  - policy_version: "finance_read_v1.0"
+    idp_group: "sales-ops"
+    tool_name: "erp.get_open_invoices"
+    effect: "ALLOW"
+    pii_redaction_rules: ["SSN", "EIN", "IBAN", "CREDIT_CARD", "TAX_ID"]
+
+  - policy_version: "crm_write_v1.1"
+    idp_group: "sales-ops"
+    tool_name: "crm.update_deal_stage"
+    effect: "ALLOW"
+    hitl_approver_group: "ops-admins"
+
+  - policy_version: "finance_write_v1.2"
+    idp_group: "sales-ops"
+    tool_name: "erp.issue_credit_memo"
+    effect: "ALLOW"
+    hitl_approver_group: "finance-managers"
+    max_amount_threshold: 10000
+
+  # Note: sales-ops intentionally lacks billing.update_invoice & comms.send_external_email
+  # -> calling them triggers HTTP 403 FORBIDDEN_RBAC!
+
+  # Finance Managers — Can read + propose + approve finance HITL writes (Separation of Duties enforced)
+  - policy_version: "crm_read_v1.0"
+    idp_group: "finance-managers"
+    tool_name: "crm.get_overdue_accounts"
+    effect: "ALLOW"
+    pii_redaction_rules: ["SSN", "SALARY_NOTES", "CREDIT_CARD"]
+
+  - policy_version: "crm_read_v1.0"
+    idp_group: "finance-managers"
+    tool_name: "crm.get_account_health"
+    effect: "ALLOW"
+    pii_redaction_rules: ["SSN", "SALARY_NOTES", "CREDIT_CARD"]
+
+  - policy_version: "finance_read_v1.0"
+    idp_group: "finance-managers"
+    tool_name: "erp.get_open_invoices"
+    effect: "ALLOW"
+    pii_redaction_rules: ["SSN", "CREDIT_CARD", "IBAN"]
+
+  - policy_version: "finance_read_v1.0"
+    idp_group: "finance-managers"
+    tool_name: "erp.draft_invoice_reconciliation"
+    effect: "ALLOW"
+    pii_redaction_rules: ["SSN", "CREDIT_CARD", "IBAN"]
+
+  - policy_version: "finance_write_v1.2"
+    idp_group: "finance-managers"
+    tool_name: "erp.issue_credit_memo"
+    effect: "ALLOW"
+    hitl_approver_group: "finance-managers"
+    max_amount_threshold: 50000
+
+  - policy_version: "finance_write_v1.2"
+    idp_group: "finance-managers"
+    tool_name: "billing.update_invoice"
+    effect: "ALLOW"
+    hitl_approver_group: "finance-managers"
+
+  # Ops Admins — Full visibility on pinned tools + approver for ops/comms
+  - policy_version: "crm_read_v1.0"
+    idp_group: "ops-admins"
+    tool_name: "crm.get_overdue_accounts"
+    effect: "ALLOW"
+    pii_redaction_rules: ["SSN", "SALARY_NOTES", "CREDIT_CARD"]
+
+  - policy_version: "crm_read_v1.0"
+    idp_group: "ops-admins"
+    tool_name: "crm.get_account_health"
+    effect: "ALLOW"
+    pii_redaction_rules: ["SSN", "SALARY_NOTES", "CREDIT_CARD"]
+
+  - policy_version: "finance_read_v1.0"
+    idp_group: "ops-admins"
+    tool_name: "erp.get_open_invoices"
+    effect: "ALLOW"
+    pii_redaction_rules: ["SSN", "SALARY_NOTES", "CREDIT_CARD"]
+
+  - policy_version: "finance_read_v1.0"
+    idp_group: "ops-admins"
+    tool_name: "erp.draft_invoice_reconciliation"
+    effect: "ALLOW"
+    pii_redaction_rules: ["SSN", "SALARY_NOTES", "CREDIT_CARD"]
+
+  - policy_version: "crm_write_v1.1"
+    idp_group: "ops-admins"
+    tool_name: "crm.update_deal_stage"
+    effect: "ALLOW"
+    hitl_approver_group: "ops-admins"
+
+  - policy_version: "finance_write_v1.2"
+    idp_group: "ops-admins"
+    tool_name: "erp.issue_credit_memo"
+    effect: "ALLOW"
+    hitl_approver_group: "finance-managers"
+    max_amount_threshold: 100000
+
+  - policy_version: "finance_write_v1.2"
+    idp_group: "ops-admins"
+    tool_name: "billing.update_invoice"
+    effect: "ALLOW"
+    hitl_approver_group: "finance-managers"
+
+  - policy_version: "comms_write_v1.0"
+    idp_group: "ops-admins"
+    tool_name: "comms.send_external_email"
+    effect: "ALLOW"
+    hitl_approver_group: "ops-admins"
+
+  # Junior Rep — Minimal read-only access (great for Confused Deputy live demos!)
+  - policy_version: "crm_read_v1.0"
+    idp_group: "junior-sales"
+    tool_name: "crm.get_account_health"
+    effect: "ALLOW"
+    pii_redaction_rules: ["SSN", "EIN", "IBAN", "CREDIT_CARD", "SALARY_NOTES", "EMAIL", "PHONE", "TAX_ID"]

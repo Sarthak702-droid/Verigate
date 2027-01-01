@@ -1,0 +1,17 @@
+{
+  "collection_name": "client_sop_rag",
+  "vectors": {
+    "size": 1536,
+    "distance": "Cosine",
+    "on_disk": true
+  },
+  "optimizers_config": {
+    "default_segment_number": 4
+  },
+  "payload_schema": {
+    "tenant_id": { "type": "keyword", "index": true },
+    "allowed_idp_groups": { "type": "keyword", "index": true },
+    "document_source": { "type": "keyword", "index": true },
+    "classification": { "type": "keyword", "index": true }
+  }
+}

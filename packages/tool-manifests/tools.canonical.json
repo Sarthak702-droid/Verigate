@@ -1,0 +1,184 @@
+[
+  {
+    "tool_name": "crm.get_overdue_accounts",
+    "downstream_system": "postgres_crm",
+    "access_mode": "READ_ONLY",
+    "version": "v1.0",
+    "policy_id_version": "crm_read_v1.0",
+    "pagination_cap": 25,
+    "description": "Retrieve overdue enterprise B2B accounts above a minimum USD threshold with deterministic keyset pagination (hard cap: 25 rows) and automatic PII redaction.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "min_overdue_usd": { "type": "number", "minimum": 0, "default": 25000 },
+        "include_tax_id": { "type": "boolean", "default": false },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 25 },
+        "cursor": { "type": ["string", "null"], "default": null }
+      }
+    },
+    "pii_fields": ["ssn_tax_id", "tax_id", "salary_notes", "billing_email", "phone"],
+    "untrusted_text_fields": ["internal_notes", "last_email_snippet"],
+    "required_approver_group": null,
+    "is_active": true
+  },
+  {
+    "tool_name": "crm.get_account_health",
+    "downstream_system": "postgres_crm",
+    "access_mode": "READ_ONLY",
+    "version": "v1.0",
+    "policy_id_version": "crm_read_v1.0",
+    "pagination_cap": 25,
+    "description": "Fetch a single account's health score, ARR, overdue balance, renewal date, and sanitized recent activity.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["account_query"],
+      "properties": {
+        "account_query": { "type": "string", "minLength": 1, "maxLength": 120 }
+      }
+    },
+    "pii_fields": ["ssn_tax_id", "tax_id", "salary_notes", "billing_email", "phone"],
+    "untrusted_text_fields": ["internal_notes", "last_email_snippet"],
+    "required_approver_group": null,
+    "is_active": true
+  },
+  {
+    "tool_name": "erp.get_open_invoices",
+    "downstream_system": "mock_erp",
+    "access_mode": "READ_ONLY",
+    "version": "v1.0",
+    "policy_id_version": "finance_read_v1.0",
+    "pagination_cap": 25,
+    "description": "List open or overdue ERP invoices with optional account filter, capped at 25 rows per call.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "account_name": { "type": "string" },
+        "status": { "type": "string", "enum": ["OPEN", "OVERDUE", "CREDITED", "PAID"] },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 25 },
+        "cursor": { "type": ["string", "null"], "default": null }
+      }
+    },
+    "pii_fields": ["tax_id", "bank_iban"],
+    "untrusted_text_fields": ["memo", "customer_note"],
+    "required_approver_group": null,
+    "is_active": true
+  },
+  {
+    "tool_name": "erp.draft_invoice_reconciliation",
+    "downstream_system": "mock_erp",
+    "access_mode": "READ_ONLY",
+    "version": "v1.0",
+    "policy_id_version": "finance_read_v1.0",
+    "pagination_cap": 25,
+    "description": "Compare open ERP invoices against PO references and produce a read-only reconciliation variance report.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["account_name"],
+      "properties": {
+        "account_name": { "type": "string", "minLength": 1 }
+      }
+    },
+    "pii_fields": ["tax_id", "bank_iban"],
+    "untrusted_text_fields": ["memo", "customer_note"],
+    "required_approver_group": null,
+    "is_active": true
+  },
+  {
+    "tool_name": "crm.update_deal_stage",
+    "downstream_system": "postgres_crm",
+    "access_mode": "HITL_WRITE",
+    "version": "v1.0",
+    "policy_id_version": "crm_write_v1.1",
+    "pagination_cap": 25,
+    "description": "Propose updating a B2B account's deal stage. Always paused at the Human-in-the-Loop Slack/Teams approval gate before mutating state.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["account_id", "new_stage", "reason"],
+      "properties": {
+        "account_id": { "type": "string" },
+        "new_stage": { "type": "string", "enum": ["DISCOVERY", "PROPOSAL", "NEGOTIATION", "CLOSED_WON", "CLOSED_LOST", "AT_RISK"] },
+        "reason": { "type": "string", "minLength": 3, "maxLength": 300 }
+      }
+    },
+    "pii_fields": [],
+    "untrusted_text_fields": ["reason"],
+    "required_approver_group": "ops-admins",
+    "is_active": true
+  },
+  {
+    "tool_name": "erp.issue_credit_memo",
+    "downstream_system": "mock_erp",
+    "access_mode": "HITL_WRITE",
+    "version": "v1.2",
+    "policy_id_version": "finance_write_v1.2",
+    "pagination_cap": 25,
+    "description": "Propose issuing a credit memo against an open ERP invoice. Intercepted by HITL gate; requires independent finance-managers approval with cryptographic signature.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["account_name", "invoice_id", "amount_usd", "new_status"],
+      "properties": {
+        "account_name": { "type": "string", "minLength": 1 },
+        "invoice_id": { "type": "string", "pattern": "^INV-[0-9]+$" },
+        "amount_usd": { "type": "number", "exclusiveMinimum": 0, "maximum": 250000 },
+        "new_status": { "type": "string", "enum": ["credited", "partially_credited"] },
+        "reason": { "type": "string", "maxLength": 300 }
+      }
+    },
+    "pii_fields": [],
+    "untrusted_text_fields": ["reason"],
+    "required_approver_group": "finance-managers",
+    "is_active": true
+  },
+  {
+    "tool_name": "billing.update_invoice",
+    "downstream_system": "mock_erp",
+    "access_mode": "HITL_WRITE",
+    "version": "v1.0",
+    "policy_id_version": "finance_write_v1.2",
+    "pagination_cap": 25,
+    "description": "Propose changing an invoice status or due date. Intercepted by HITL gate prior to downstream ERP execution.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["invoice_id", "status"],
+      "properties": {
+        "invoice_id": { "type": "string", "pattern": "^INV-[0-9]+$" },
+        "status": { "type": "string", "enum": ["OPEN", "OVERDUE", "CREDITED", "PAID", "DISPUTED"] },
+        "note": { "type": "string", "maxLength": 300 }
+      }
+    },
+    "pii_fields": [],
+    "untrusted_text_fields": ["note"],
+    "required_approver_group": "finance-managers",
+    "is_active": true
+  },
+  {
+    "tool_name": "comms.send_external_email",
+    "downstream_system": "mock_erp",
+    "access_mode": "HITL_WRITE",
+    "version": "v1.0",
+    "policy_id_version": "comms_write_v1.0",
+    "pagination_cap": 25,
+    "description": "Propose sending an external billing or customer escalation email. Blocked until an authorized manager approves the exact diff preview.",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["to_email", "subject", "body"],
+      "properties": {
+        "to_email": { "type": "string", "format": "email" },
+        "subject": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 2000 }
+      }
+    },
+    "pii_fields": [],
+    "untrusted_text_fields": ["body"],
+    "required_approver_group": "ops-admins",
+    "is_active": true
+  }
+]

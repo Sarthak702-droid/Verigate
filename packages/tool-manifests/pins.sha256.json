@@ -1,0 +1,70 @@
+{
+  "generated_at": "2027-01-01T06:11:34.144Z",
+  "algorithm": "RFC8785+SHA256+HMAC-SHA256",
+  "pins": [
+    {
+      "tool_name": "crm.get_overdue_accounts",
+      "version": "v1.0",
+      "access_mode": "READ_ONLY",
+      "schema_sha256": "e119e41c65f6931d968e9596db82b566ff185c1c317e8a907c355f8ef38680fa",
+      "hmac_pin": "794810df1e0c1bbbd083878eb6ed554e1195c49ff2788989a07fc19240530519",
+      "pinned_at": "2027-01-01T06:11:34.144Z"
+    },
+    {
+      "tool_name": "crm.get_account_health",
+      "version": "v1.0",
+      "access_mode": "READ_ONLY",
+      "schema_sha256": "95e084f4117b16fcc2a5dc2274649cb0142f25abe9bf9be1ed5aeb521dac4877",
+      "hmac_pin": "700ba965cc57d9ce7679fc80f952774fa0ad6875d385e5a73ab3d6122a0f826b",
+      "pinned_at": "2027-01-01T06:11:34.144Z"
+    },
+    {
+      "tool_name": "erp.get_open_invoices",
+      "version": "v1.0",
+      "access_mode": "READ_ONLY",
+      "schema_sha256": "40383eae6953fcfb07c7f4eec2d85333535a26daeb0316e0ccd9a1d7c2f3ec1f",
+      "hmac_pin": "ced714beebdc67f306afefba69127d5764b3585f45134aaca13de368f606116e",
+      "pinned_at": "2027-01-01T06:11:34.144Z"
+    },
+    {
+      "tool_name": "erp.draft_invoice_reconciliation",
+      "version": "v1.0",
+      "access_mode": "READ_ONLY",
+      "schema_sha256": "b4e2078ad6b83c9922fc6c88e25b214568739ef22f81029deefacba0f2d11ee4",
+      "hmac_pin": "a80444f418f541c370407c955c8f53ab25164260a5244a0b9e6e2f17506a6096",
+      "pinned_at": "2027-01-01T06:11:34.144Z"
+    },
+    {
+      "tool_name": "crm.update_deal_stage",
+      "version": "v1.0",
+      "access_mode": "HITL_WRITE",
+      "schema_sha256": "eeebb5ddb6286323119adc2f05bdc93e04769848a2e1fdac209b6b97322b4c38",
+      "hmac_pin": "1260835d1f9ad058d1fb61effd366ef45809cf12559db76c6e6938b6996549e9",
+      "pinned_at": "2027-01-01T06:11:34.144Z"
+    },
+    {
+      "tool_name": "erp.issue_credit_memo",
+      "version": "v1.2",
+      "access_mode": "HITL_WRITE",
+      "schema_sha256": "0a951598dc36e9598ae3bf5bd3180221ec09cbe4729774da4d62c79da1ed8aec",
+      "hmac_pin": "47feba44bad70785c8305eb0b6d756c0c8f07583a1eba323f3fab3e51a166d3a",
+      "pinned_at": "2027-01-01T06:11:34.144Z"
+    },
+    {
+      "tool_name": "billing.update_invoice",
+      "version": "v1.0",
+      "access_mode": "HITL_WRITE",
+      "schema_sha256": "f301c158e6b59cb838250f23d1fdeec1151290a58aec2a5f09ce37210ccfff96",
+      "hmac_pin": "a82a3ffdd93c099d1443d596d56d749f8e25f765c8347fe24cce06b0fc389537",
+      "pinned_at": "2027-01-01T06:11:34.144Z"
+    },
+    {
+      "tool_name": "comms.send_external_email",
+      "version": "v1.0",
+      "access_mode": "HITL_WRITE",
+      "schema_sha256": "ee8f6f79213442226f9e60bc4a1472c8f18fa43fed7017301c6d4a0de38dc3e9",
+      "hmac_pin": "392443631073fe6fba6c930629030a36b1a4b3c8463ea93ac8f14e5931ec7520",
+      "pinned_at": "2027-01-01T06:11:34.144Z"
+    }
+  ]
+}

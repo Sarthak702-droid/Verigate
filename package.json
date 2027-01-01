@@ -1,0 +1,27 @@
+{
+  "name": "verigate-zero-trust-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Verigate — 6-Layer Zero-Trust MCP Gateway & AI Ops Engine by Satpathy Solutions",
+  "packageManager": "pnpm@12.25.1",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "pnpm --filter @verigate/shared-types build && pnpm --filter @verigate/mcp-gateway build && pnpm --filter @verigate/demo-sandbox build && pnpm --filter @verigate/audit-ui build",
+    "build:core": "pnpm --filter @verigate/shared-types build && pnpm --filter @verigate/mcp-gateway build && pnpm --filter @verigate/demo-sandbox build",
+    "dev:gateway": "pnpm --filter @verigate/mcp-gateway start:dev",
+    "dev:ui": "pnpm --filter @verigate/audit-ui dev",
+    "dev:mock-erp": "pnpm --filter @verigate/demo-sandbox start",
+    "pins:generate": "node --experimental-strip-types scripts/generate-tool-pins.ts",
+    "test": "pnpm --filter @verigate/mcp-gateway test",
+    "verify:e2e": "node --experimental-strip-types scripts/verify-e2e-demo.ts",
+    "typecheck": "pnpm -r typecheck",
+    "docker:up": "docker compose -f infra/docker/docker-compose.yml up --build -d",
+    "docker:down": "docker compose -f infra/docker/docker-compose.yml down"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3",
+    "@types/node": "^22.10.0"
+  }
+}
